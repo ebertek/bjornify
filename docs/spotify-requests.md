@@ -7,3 +7,5 @@ Quota exhaustion and ordinary throttling have independent deadlines. A usable Sp
 Autocomplete waits briefly for typing to settle and shares one running search across identical inputs. It drops stale requests or requests that exceed the Discord response budget. The worker slot is held until the blocking request actually finishes. Suggestions live only as long as that request and its waiting interactions. Slash command search and track selection continue to work independently.
 
 [Spotify Personal quotas and rate limits](https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal)
+
+The restricted Sonos fallback requires an explicit device-restriction reason or message and the existing Sonos identity checks. Account, scope, Premium, policy and other generic denials stop at the public API. The private command is attempted once. An acknowledgment leaves delivery unverified, and a timeout or unconfirmed write leaves the outcome unknown. Check the Spotify queue before repeating either request.

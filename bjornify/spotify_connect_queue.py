@@ -36,6 +36,15 @@ class ConnectQueueError(RuntimeError):
     """Safe, actionable queue failure without OAuth or receiver secrets."""
 
 
+class ConnectQueueUncertain(ConnectQueueError):
+    """The subprocess may have sent a write; the caller must not replay it."""
+
+
+def connect_fallback_enabled():
+    """Report the existing queue-only switch."""
+    return os.getenv("BJORNIFY_CONNECT_ENABLED", "true").lower() in {"true", "1", "yes"}
+
+
 def private_sonos_ip(value):
     """Return a private IPv4 address; reject DNS names and unusual network targets."""
     try:
@@ -135,11 +144,7 @@ def queue_restricted_sonos(
     Returns only after the command endpoint acknowledges the single addition.
     The Spotify app, rather than this private endpoint, confirms delivery.
     """
-    if os.getenv("BJORNIFY_CONNECT_ENABLED", "true").lower() not in {
-        "true",
-        "1",
-        "yes",
-    }:
+    if not connect_fallback_enabled():
         raise ConnectQueueError("The Spotify Connect fallback is disabled.")
     if not VALID_TRACK_URI.fullmatch(uri):
         raise ConnectQueueError("Only one Spotify track URI is supported.")
@@ -211,10 +216,10 @@ def queue_restricted_sonos(
             check=False,
             timeout=CONNECT_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise ConnectQueueError(
-            "Connect queue command failed or timed out; outcome is unknown."
-        ) from error
+    except OSError as error:
+        raise ConnectQueueError("Spotify Connect could not start.") from error
+    except subprocess.TimeoutExpired as error:
+        raise ConnectQueueUncertain("Spotify Connect timed out.") from error
 
     if completed.returncode == 1:
         limited = re.fullmatch(
@@ -231,6 +236,10 @@ def queue_restricted_sonos(
             )
             web_api_cooldown.record(error)
             raise error
+    if completed.returncode == 1 and any(
+        line.startswith("REFUSED:") for line in (completed.stderr or "").splitlines()
+    ):
+        raise ConnectQueueError("Spotify Connect could not verify the active session.")
     if completed.returncode != 0 or not completed.stdout.startswith(
         "SENT: one Connect-state queue command"
     ):
@@ -240,8 +249,8 @@ def queue_restricted_sonos(
             "Restricted-Sonos queue command failed (exit status %d)",
             completed.returncode,
         )
-        raise ConnectQueueError(
-            "Spotify Connect did not confirm the queue request; outcome is unknown."
+        raise ConnectQueueUncertain(
+            "Spotify Connect did not confirm the queue request."
         )
-    _LOGGER.info("Spotify Connect accepted a queue addition to Sonos room %s", name)
+    _LOGGER.info("Spotify Connect acknowledged one queue request")
     return True

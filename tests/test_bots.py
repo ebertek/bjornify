@@ -104,7 +104,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         )
         self.spotify.current_playback.return_value = None
         with patch.object(self.bjornify.time, "sleep"):
-            response = self.bjornify.player_add_track("spotify:track:test")
+            response = self.bjornify.player_add_track("spotify:track:test").message
         self.assertEqual(response, "Started playback: spotify:track:test")
         self.spotify.start_playback.assert_called_once_with(
             device_id="iphone-test", uris=["spotify:track:test"]
@@ -185,7 +185,9 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         """An active player uses Spotify add_to_queue."""
         self.spotify.current_playback.return_value = {"is_playing": True}
 
-        result = self.bjornify.player_add_track("spotify:track:123", "Artist", "Song")
+        result = self.bjornify.player_add_track(
+            "spotify:track:123", "Artist", "Song"
+        ).message
 
         self.assertEqual(result, "Queued: Artist - Song")
         self.spotify.add_to_queue.assert_called_once_with("spotify:track:123")
@@ -208,7 +210,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         with patch.object(self.bjornify, "find_playing_speaker") as find:
             result = self.bjornify.player_add_track(
                 "spotify:track:requested", "Slowdive", "Souvlaki Space Station"
-            )
+            ).message
 
         self.assertIn("Restricted Sonos queue fallback unavailable", result)
         self.assertIn("Only one Spotify track URI is supported", result)
@@ -238,10 +240,10 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         ) as connect:
             result = self.bjornify.player_add_track(
                 "spotify:track:requested", "Slowdive", "Souvlaki Space Station"
-            )
+            ).message
         self.assertEqual(
             result,
-            "Queued: Slowdive - Souvlaki Space Station",
+            "Spotify Connect acknowledged the request for Slowdive - Souvlaki Space Station. Check the Spotify queue to verify delivery.",
         )
         connect.assert_called_once_with(
             "spotify:track:requested", playback, self.bjornify.auth_manager
@@ -261,23 +263,35 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
                 "Connect authorization missing."
             ),
         ) as connect:
-            result = self.bjornify.player_add_track("spotify:track:requested")
+            result = self.bjornify.player_add_track("spotify:track:requested").message
         self.assertIn("Connect authorization missing", result)
         self.assertNotIn("Queued:", result)
         connect.assert_called_once()
         self.spotify.add_to_queue.assert_called_once()
 
     def test_unrelated_queue_403_still_reports_permission_errors(self):
-        """A scope or allowlist error should not be called a device restriction."""
-        self.spotify.current_playback.return_value = {"is_playing": True}
-        self.spotify.add_to_queue.side_effect = SpotifyException(
-            403, -1, "Insufficient client scope"
-        )
-
-        result = self.bjornify.player_add_track("spotify:track:requested")
-
-        self.assertIn("Premium", result)
-        self.assertNotIn("NOT queued", result)
+        """Generic account, policy and permission denials never use Connect."""
+        self.spotify.current_playback.return_value = self._paused_sonos_snapshot()
+        self.spotify.current_playback.return_value["is_playing"] = True
+        for reason, message in (
+            (None, "Insufficient client scope"),
+            (None, "Player command failed: Restriction violated"),
+            ("PREMIUM_REQUIRED", "Premium required"),
+            ("FORBIDDEN", "User not registered for this app"),
+            ("POLICY_VIOLATION", "Policy restriction violated on restricted device"),
+            ("INSUFFICIENT_SCOPE", "Restricted device"),
+            (None, "Permission denied for restricted device"),
+        ):
+            with self.subTest(reason=reason, message=message):
+                self.spotify.add_to_queue.side_effect = SpotifyException(
+                    403, -1, message, reason=reason
+                )
+                with patch.object(self.bjornify, "queue_restricted_sonos") as queue:
+                    result = self.bjornify.player_add_track(
+                        "spotify:track:requested"
+                    ).message
+                self.assertIn("Premium", result)
+                queue.assert_not_called()
 
     @staticmethod
     def _paused_sonos_snapshot():
@@ -310,8 +324,8 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             ) as queue,
             patch.object(self.bjornify.time, "sleep") as sleep,
         ):
-            result = self.bjornify.player_add_track("spotify:track:requested")
-        self.assertEqual(result, "Queued: spotify:track:requested")
+            result = self.bjornify.player_add_track("spotify:track:requested").message
+        self.assertIn("Spotify Connect acknowledged", result)
         queue.assert_called_once_with(
             "spotify:track:requested", playing, self.bjornify.auth_manager
         )
@@ -338,7 +352,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             ),
             patch.object(self.bjornify, "queue_restricted_sonos") as queue,
         ):
-            result = self.bjornify.player_add_track("spotify:track:requested")
+            result = self.bjornify.player_add_track("spotify:track:requested").message
         self.assertIn("identity changed", result)
         queue.assert_not_called()
 
@@ -359,7 +373,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             patch.object(self.bjornify, "queue_restricted_sonos") as queue,
             patch.object(self.bjornify.time, "sleep") as sleep,
         ):
-            result = self.bjornify.player_add_track("spotify:track:requested")
+            result = self.bjornify.player_add_track("spotify:track:requested").message
         self.assertIn("did not confirm", result)
         queue.assert_not_called()
         self.assertEqual(sleep.call_count, 3)
@@ -374,7 +388,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
 
         result = self.bjornify.player_add_track(
             "spotify:track:requested", "Artist", "Requested song"
-        )
+        ).message
 
         self.assertEqual(
             result,
@@ -398,7 +412,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             "device": {"id": None, "name": "CarPlay"},
         }
 
-        result = self.bjornify.player_add_track("spotify:track:requested")
+        result = self.bjornify.player_add_track("spotify:track:requested").message
 
         self.assertEqual(
             result,
@@ -424,7 +438,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             403, -1, "Restricted device"
         )
 
-        result = self.bjornify.player_add_track("spotify:track:requested")
+        result = self.bjornify.player_add_track("spotify:track:requested").message
 
         self.assertIn("Paused restricted Sonos", result)
         self.spotify.add_to_queue.assert_not_called()
@@ -441,7 +455,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             429, -1, "Rate limited", headers={"Retry-After": "5"}
         )
 
-        result = self.bjornify.player_add_track("spotify:track:requested")
+        result = self.bjornify.player_add_track("spotify:track:requested").message
 
         self.assertIn("rate-limited", result)
         self.assertNotIn("Queued:", result)
@@ -457,7 +471,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             ]
         }
 
-        result = self.bjornify.player_add_track("spotify:track:123")
+        result = self.bjornify.player_add_track("spotify:track:123").message
 
         self.assertEqual(result, "Started playback: spotify:track:123")
         self.spotify.start_playback.assert_called_once_with(
@@ -471,7 +485,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             "devices": [{"name": "Living room", "id": "first"}]
         }
 
-        result = self.bjornify.player_add_track("spotify:track:123")
+        result = self.bjornify.player_add_track("spotify:track:123").message
 
         self.assertEqual(result, "Started playback: spotify:track:123")
         self.spotify.start_playback.assert_called_once_with(
@@ -492,7 +506,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             ]
         }
 
-        result = self.bjornify.player_add_track("spotify:track:123")
+        result = self.bjornify.player_add_track("spotify:track:123").message
 
         self.assertEqual(result, "Started playback: spotify:track:123")
         self.spotify.start_playback.assert_called_once_with(
@@ -509,7 +523,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             ]
         }
 
-        self.bjornify.player_add_track("spotify:track:123")
+        self.bjornify.player_add_track("spotify:track:123").message
 
         self.spotify.start_playback.assert_called_once_with(
             device_id="echo", uris=["spotify:track:123"]
@@ -526,7 +540,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         }
 
         self.assertEqual(
-            self.bjornify.player_add_track("spotify:track:123"),
+            self.bjornify.player_add_track("spotify:track:123").message,
             "No available devices to start playback.",
         )
         self.spotify.start_playback.assert_not_called()
@@ -537,7 +551,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         self.spotify.devices.return_value = {"devices": []}
 
         self.assertEqual(
-            self.bjornify.player_add_track("spotify:track:123"),
+            self.bjornify.player_add_track("spotify:track:123").message,
             "No available devices to start playback.",
         )
         self.spotify.start_playback.assert_not_called()
@@ -556,9 +570,13 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             }
         }
         with patch.object(
-            self.bjornify, "player_add_track", return_value="Queued: Artist - Song"
+            self.bjornify,
+            "player_add_track",
+            return_value=self.bjornify.QueueResult(
+                "Queued: Artist - Song", self.bjornify.QueueOutcome.ACCEPTED
+            ),
         ) as add:
-            response = self.bjornify.player_add_item_to_playback_queue("Song")
+            response = self.bjornify.player_add_item_to_playback_queue("Song").message
 
         self.assertEqual(response, "Queued: Artist - Song")
         self.spotify.search.assert_called_once_with(q="Song", limit=1, type="track")
@@ -569,7 +587,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         self.spotify.search.return_value = {"tracks": {"items": []}}
 
         self.assertEqual(
-            self.bjornify.player_add_item_to_playback_queue("no such song"),
+            self.bjornify.player_add_item_to_playback_queue("no such song").message,
             "No search results.",
         )
         self.spotify.add_to_queue.assert_not_called()
@@ -579,7 +597,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         self.spotify.search.side_effect = SpotifyException(503, -1, "Unavailable")
 
         self.assertEqual(
-            self.bjornify.player_add_item_to_playback_queue("Song"),
+            self.bjornify.player_add_item_to_playback_queue("Song").message,
             "Spotify is unavailable. Try again later.",
         )
 
@@ -678,7 +696,9 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         with patch.object(
             self.bjornify,
             "player_add_item_to_playback_queue",
-            return_value="Queued: Artist - Song",
+            return_value=self.bjornify.QueueResult(
+                "Queued: Artist - Song", self.bjornify.QueueOutcome.ACCEPTED
+            ),
         ) as add:
             asyncio.run(self.bjornify.add_track.callback(context, query="Song"))
 
@@ -693,7 +713,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         with patch.object(
             self.bjornify,
             "player_add_item_to_playback_queue",
-            return_value="Failed to add track to queue.",
+            return_value=self.bjornify.QueueResult("Failed to add track to queue."),
         ):
             asyncio.run(self.bjornify.add_track.callback(context, query="Song"))
 
@@ -844,7 +864,8 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             429, -1, "Rate limited", headers={"Retry-After": "16"}
         )
         self.assertIn(
-            "16 seconds", self.bjornify.player_add_item_to_playback_queue("Song")
+            "16 seconds",
+            self.bjornify.player_add_item_to_playback_queue("Song").message,
         )
 
     def test_quota_exceeded_is_distinct_from_rate_limit(self):
@@ -854,7 +875,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         )
         self.assertIn(
             "Spotify API quota exceeded",
-            self.bjornify.player_add_item_to_playback_queue("Song"),
+            self.bjornify.player_add_item_to_playback_queue("Song").message,
         )
 
     def test_http_429_records_shared_deadline_before_other_commands(
@@ -922,7 +943,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         with patch.object(
             self.bjornify,
             "player_add_track",
-            return_value="Spotify denied access (403).",
+            return_value=self.bjornify.QueueResult("Spotify denied access (403)."),
         ):
             asyncio.run(
                 self.bjornify.add_slash.callback(interaction, query="spotify:track:123")
@@ -932,29 +953,61 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             "❌ Spotify denied access (403).", ephemeral=True
         )
 
-    def test_slash_add_connect_accepted_response_is_success(self):
-        """Slash /add reports a confirmed Connect endpoint acknowledgement."""
-        interaction = MagicMock()
-        interaction.user.name = "Test"
-        interaction.response.defer = AsyncMock()
-        interaction.followup.send = AsyncMock()
-        self.spotify.track.return_value = {
-            "name": "Song",
-            "artists": [{"name": "Artist"}],
-        }
-        with patch.object(
-            self.bjornify,
-            "player_add_track",
-            return_value="Queued: Artist - Song (Spotify Connect accepted request)",
-        ):
-            asyncio.run(
-                self.bjornify.add_slash.callback(interaction, query="spotify:track:123")
-            )
-        interaction.response.defer.assert_awaited_once()
-        interaction.followup.send.assert_awaited_once_with(
-            "✅ Queued: Artist - Song (Spotify Connect accepted request)",
-            delete_after=10,
+    def test_queue_outcomes_match_across_prefix_slash_and_dropdown(self):
+        """Keep one private write and the same outcome in each Discord entry point."""
+        uri = "spotify:track:synthetic"
+        track = {"name": "Song", "artists": [{"name": "Artist"}], "uri": uri}
+        self.spotify.track.return_value = track
+        self.spotify.search.return_value = {"tracks": {"items": [track]}}
+        self.spotify.current_playback.return_value = {"is_playing": True}
+        self.spotify.add_to_queue.side_effect = SpotifyException(
+            403, -1, "Restricted device"
         )
+
+        async def scenario(uncertain):
+            context = MagicMock(send=AsyncMock())
+            slash = MagicMock()
+            slash.response.defer = AsyncMock()
+            slash.followup.send = AsyncMock()
+            selection = MagicMock()
+            selection.response.defer = AsyncMock()
+            selection.followup.send = AsyncMock(return_value=MagicMock())
+            chosen = MagicMock(user=selection.user)
+            chosen.response.defer = AsyncMock()
+            chosen.response.send_message = AsyncMock()
+            chosen.followup.send = AsyncMock()
+            chosen.message.edit = AsyncMock()
+            chosen.message.delete = AsyncMock()
+
+            with patch.object(
+                self.bjornify,
+                "queue_restricted_sonos",
+                side_effect=(
+                    self.bjornify.ConnectQueueUncertain() if uncertain else None
+                ),
+            ) as queue:
+                await self.bjornify.add_track.callback(context, query=uri)
+                await self.bjornify.add_slash.callback(slash, query=uri)
+                await self.bjornify.add_slash.callback(selection, query="Song")
+                dropdown = selection.followup.send.await_args.kwargs["view"].children[0]
+                with patch.object(type(dropdown), "values", [uri]):
+                    await dropdown.callback(chosen)
+                    await dropdown.callback(chosen)
+                self.assertEqual(queue.call_count, 3)
+
+            message = context.send.await_args.args[0]
+            self.assertEqual(slash.followup.send.await_args.args[0], message)
+            self.assertEqual(chosen.followup.send.await_args.args[0], message)
+            self.assertIn(
+                "outcome is unknown" if uncertain else "acknowledged", message
+            )
+            self.assertNotIn("Queued:", message)
+            self.assertTrue(dropdown.disabled)
+            chosen.followup.send.assert_awaited_once()
+
+        for uncertain in (False, True):
+            with self.subTest(uncertain=uncertain):
+                asyncio.run(scenario(uncertain))
 
     def test_only_discord_owner_can_start_connect_playback(self):
         """Nonowners cannot obtain private device-pairing challenges."""
@@ -1071,11 +1124,15 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             "artists": [{"name": "Artist"}],
         }
         with patch.object(
-            self.bjornify, "player_add_track", return_value="Queued: Artist - Song"
+            self.bjornify,
+            "player_add_track",
+            return_value=self.bjornify.QueueResult(
+                "Queued: Artist - Song", self.bjornify.QueueOutcome.ACCEPTED
+            ),
         ) as add:
             result = self.bjornify.player_add_item_to_playback_queue(
                 "spotify:track:123"
-            )
+            ).message
         self.assertEqual(result, "Queued: Artist - Song")
         add.assert_called_once_with("spotify:track:123", "Artist", "Song")
 
@@ -1092,7 +1149,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             SpotifyException(403, -1, "Restricted device"),
             None,
         ]
-        result = self.bjornify.player_add_track("spotify:track:123")
+        result = self.bjornify.player_add_track("spotify:track:123").message
         self.assertTrue(result.startswith("Started playback:"))
         self.assertEqual(self.spotify.start_playback.call_count, 2)
 
@@ -1194,7 +1251,9 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             "artists": [{"name": "Artist"}],
         }
         with patch.object(
-            self.bjornify, "player_add_track", return_value="No available devices."
+            self.bjornify,
+            "player_add_track",
+            return_value=self.bjornify.QueueResult("No available devices."),
         ):
             asyncio.run(
                 self.bjornify.add_track.callback(
