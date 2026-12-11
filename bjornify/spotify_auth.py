@@ -72,6 +72,8 @@ class PrivateTokenCache(CacheFileHandler):
         if context is None:
             context = self.store.state()[0], False, None
         generation, authorize, authorized_at = context
+        # Only the local authorization exchange supplies this provenance.
+        token_info.pop("authorized_at", None)
         if authorized_at is not None:
             token_info["authorized_at"] = authorized_at
         self.store.commit(

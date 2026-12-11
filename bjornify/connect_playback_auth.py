@@ -46,13 +46,22 @@ KNOWN_ERRORS = {
 class PlaybackGrantRequired(ValueError):
     """The saved Connect grant is missing, expired or revoked."""
 
+    def __init__(self):
+        super().__init__("Connect playback needs to be paired again.")
+
 
 class PlaybackOAuthConfigurationError(ValueError):
     """Spotify rejected the Connect OAuth client configuration."""
 
+    def __init__(self):
+        super().__init__("Spotify rejected the Connect OAuth client configuration.")
+
 
 class PlaybackOAuthUnavailable(ValueError):
     """Connect token refresh failed without invalidating the saved grant."""
+
+    def __init__(self):
+        super().__init__("Spotify Connect refresh is temporarily unavailable.")
 
 
 def connect_fallback_enabled():
@@ -126,14 +135,12 @@ def save_grant(payload, *, old_refresh_token=None, generation=None):
 def read_grant():
     """Load only from the dedicated Spotify Connect playback cache."""
     if grant_store().state()[1]:
-        raise PlaybackGrantRequired("Connect playback is locally disconnected.")
+        raise PlaybackGrantRequired
     try:
         with CACHE_PATH.open(encoding="utf-8") as file:
             payload = json.load(file)
     except FileNotFoundError:
-        raise PlaybackGrantRequired(
-            "No saved Spotify Connect playback grant."
-        ) from None
+        raise PlaybackGrantRequired from None
     if not isinstance(payload, dict):
         raise TypeError("Invalid experimental playback grant.")
     return payload
@@ -148,7 +155,7 @@ def valid_grant():
         data = read_grant()
         refresh = data.get("refresh_token")
         if not isinstance(refresh, str) or not refresh:
-            raise PlaybackGrantRequired("The saved Connect grant needs pairing.")
+            raise PlaybackGrantRequired
         expires_at = data.get("expires_at")
         if (
             isinstance(expires_at, (int, float))
@@ -168,28 +175,21 @@ def valid_grant():
                 },
             )
             reason = refreshed.get("error")
-            if reason in ("invalid_grant", "expired_token"):
-                store.commit(generation, lambda: CACHE_PATH.unlink(missing_ok=True))
-                raise PlaybackGrantRequired(
-                    "The Connect refresh grant expired or was revoked."
+            if reason is None:
+                return save_grant(
+                    refreshed, old_refresh_token=refresh, generation=generation
                 )
-            if reason in ("invalid_client", "unauthorized_client"):
-                raise PlaybackOAuthConfigurationError(
-                    "Spotify rejected the Connect OAuth client."
-                )
-            if reason is not None:
-                raise PlaybackOAuthUnavailable(
-                    "Spotify Connect refresh is temporarily unavailable."
-                )
-            return save_grant(
-                refreshed, old_refresh_token=refresh, generation=generation
-            )
-        except (PlaybackGrantRequired, PlaybackOAuthConfigurationError, GrantChanged):
+        except GrantChanged:
             raise
         except (ValueError, TypeError, OSError, requests.RequestException) as error:
-            raise PlaybackOAuthUnavailable(
-                "Spotify Connect refresh is temporarily unavailable."
-            ) from error
+            raise PlaybackOAuthUnavailable from error
+
+        if reason in ("invalid_grant", "expired_token"):
+            store.commit(generation, lambda: CACHE_PATH.unlink(missing_ok=True))
+            raise PlaybackGrantRequired
+        if reason in ("invalid_client", "unauthorized_client"):
+            raise PlaybackOAuthConfigurationError
+        raise PlaybackOAuthUnavailable
 
 
 def begin_pairing():

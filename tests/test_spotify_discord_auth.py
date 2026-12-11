@@ -193,6 +193,17 @@ class DiscordSpotifyLoginTests(unittest.TestCase):
             self.sessions.finish("secure-state", "old-code")
         self.assertIn("new-state", self.sessions._pending)
 
+    def test_disconnected_generation_discards_pending_callback(self):
+        """A cancelled login is removed and cannot start a token exchange."""
+        complete = MagicMock()
+        self.manager.authorization_generation = "old-generation"
+        self.begin(on_complete=complete)
+        self.sessions.discard_stale("disconnected-generation")
+        complete.assert_called_once_with(False)
+        with self.assertRaises(ValueError):
+            self.sessions.finish("secure-state", "one-time-code")
+        self.manager.get_access_token.assert_not_called()
+
     def test_denied_login_does_not_exchange_code(self):
         """A Spotify refusal ends the session without an access-token call."""
         self.begin()
