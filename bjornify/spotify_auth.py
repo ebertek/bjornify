@@ -7,6 +7,7 @@ inside the container to create or renew the six-month Spotify authorization.
 import getpass
 import hmac
 import json
+import logging
 import os
 import secrets
 import sys
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit
 import requests
 import spotipy
 from requests.adapters import HTTPAdapter
+from spotify_requests import web_api_cooldown
 from spotipy.exceptions import SpotifyException, SpotifyOauthError
 from spotipy.oauth2 import CacheFileHandler, SpotifyOAuth
 from urllib3.util.retry import Retry
@@ -96,6 +98,8 @@ def redirect_uri_from_environment():
 
 def make_auth_manager(state=None):
     """Share identical redirect, scope, and token cache for CLI and bot."""
+    # Spotipy logs complete OAuth form bodies and API Authorization headers at DEBUG.
+    logging.getLogger("spotipy.oauth2").disabled = True
     client_id = os.getenv("SPOTIPY_CLIENT_ID")
     client_secret = os.getenv("SPOTIPY_CLIENT_SECRET")
     if not client_id or not client_secret:
@@ -111,6 +115,15 @@ def make_auth_manager(state=None):
     )
 
 
+class SpotifyWebAdapter(HTTPAdapter):
+    """Check again at dispatch, after Spotipy has resolved its access token."""
+
+    def send(self, request, **kwargs):
+        """Suppress outbound requests even if OAuth delayed their dispatch."""
+        web_api_cooldown.check()
+        return super().send(request, **kwargs)
+
+
 def make_spotify_client(auth_manager=None):
     """Use one retry policy for the bot and CLI, without hidden 429 retries.
 
@@ -118,6 +131,8 @@ def make_spotify_client(auth_manager=None):
     when 429 is absent from status_forcelist. Only retry transient GET 5xx:
     a playback write must never be implicitly replayed by the HTTP adapter.
     """
+    # The client logs query strings, response bodies, and bearer tokens.
+    logging.getLogger("spotipy.client").disabled = True
     session = requests.Session()
     retry = Retry(
         total=2,
@@ -131,7 +146,7 @@ def make_spotify_client(auth_manager=None):
         raise_on_status=False,
         backoff_factor=0.4,
     )
-    session.mount("https://", HTTPAdapter(max_retries=retry))
+    session.mount("https://", SpotifyWebAdapter(max_retries=retry))
     return spotipy.Spotify(
         auth_manager=auth_manager or make_auth_manager(),
         requests_session=session,

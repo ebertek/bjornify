@@ -16,6 +16,8 @@ import subprocess
 
 import requests
 import soco
+from spotify_requests import QUOTA_EXCEEDED, web_api_cooldown
+from spotipy.exceptions import SpotifyException
 
 _LOGGER = logging.getLogger(__name__)
 CONNECT_BINARY = "/usr/local/bin/bjornify-connect"
@@ -165,6 +167,7 @@ def queue_restricted_sonos(
 
     # Spotify's desktop playback grant is entirely separate from the personal
     # Web API grant. Neither credential appears in the subprocess arguments.
+    web_api_cooldown.check()
     web_token = personal_access_token(auth_manager)
     playback_auth = importlib.import_module("connect_playback_auth")
     try:
@@ -198,6 +201,7 @@ def queue_restricted_sonos(
         uri,
         "--confirm-write",
     ]
+    web_api_cooldown.check()
     try:
         completed = subprocess.run(
             command,
@@ -212,6 +216,21 @@ def queue_restricted_sonos(
             "Connect queue command failed or timed out; outcome is unknown."
         ) from error
 
+    if completed.returncode == 1:
+        limited = re.fullmatch(
+            r"WEB_API_429 (quota|rate) ([0-9]{1,12}|unknown)\n?", completed.stdout
+        )
+        if limited:
+            kind, delay = limited.groups()
+            error = SpotifyException(
+                429,
+                -1,
+                "Spotify Connect Web API preflight was refused",
+                reason=QUOTA_EXCEEDED if kind == "quota" else None,
+                headers={"Retry-After": delay},
+            )
+            web_api_cooldown.record(error)
+            raise error
     if completed.returncode != 0 or not completed.stdout.startswith(
         "SENT: one Connect-state queue command"
     ):

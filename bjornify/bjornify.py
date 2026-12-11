@@ -5,7 +5,6 @@
 
 import asyncio
 import logging
-import math
 import os
 import signal
 import sys
@@ -38,6 +37,7 @@ from spotify_devices import select_fallback_device
 from spotify_discord_auth import SpotifyAuthorizations, start_spotify_callback
 from spotify_errors import is_sonos_device_restriction, spotify_forbidden_message
 from spotify_notifications import SpotifyAuthNotifier
+from spotify_requests import QUOTA_EXCEEDED, retry_after_seconds, web_api_cooldown
 from spotipy.exceptions import SpotifyOauthError
 
 try:
@@ -160,9 +160,6 @@ spotify_playback_pairings = DiscordPlaybackPairings()
 _LAST_PLAYBACK = None
 _LAST_PLAYBACK_LOCK = Lock()
 SESSION_HINT_TTL = 120
-_SPOTIFY_RATE_LOCK = Lock()
-_SPOTIFY_RATE_UNTIL = 0.0
-_SPOTIFY_RATE_MAX_WAIT = 5
 
 
 def remember_playback(playback):
@@ -465,69 +462,27 @@ def refresh_spotify_token(force: bool = False):
         auth_manager.refresh_access_token(token_info["refresh_token"])
 
 
-def _spotify_cooldown_remaining():
-    """Return remaining API-wide cooldown without exposing request metadata."""
-    with _SPOTIFY_RATE_LOCK:
-        return max(0.0, _SPOTIFY_RATE_UNTIL - time.monotonic())
-
-
-def _record_spotify_cooldown(seconds):
-    """Share Spotify's retry delay across simultaneous Discord commands."""
-    global _SPOTIFY_RATE_UNTIL  # pylint: disable=global-statement
-    with _SPOTIFY_RATE_LOCK:
-        _SPOTIFY_RATE_UNTIL = max(_SPOTIFY_RATE_UNTIL, time.monotonic() + seconds)
-
-
 def _spotify_request_once(method, *args, **kwargs):
-    """Retry once on 401 only, after refreshing the shared access token."""
+    """Check the shared deadline at each attempt and record every Web API 429."""
+    web_api_cooldown.check()
     try:
         return method(*args, **kwargs)
     except spotipy.exceptions.SpotifyException as error:
-        if error.http_status != 401:
-            raise
-        _LOGGER.warning("Spotify returned 401; refreshing token and retrying once")
-        refresh_spotify_token(force=True)
-        return method(*args, **kwargs)
+        web_api_cooldown.record(error)
+        raise
 
 
 def spotify_request(method, *args, **kwargs):
-    """Back off on explicit HTTP 429 only; never retry ambiguous request failures.
-
-    A 429 is a definitive rejection. Do not retry 5xx, transport timeouts, or
-    other uncertain results for queue and playback control operations.
-    """
-    for attempt in range(3):
-        remaining = _spotify_cooldown_remaining()
-        if remaining > _SPOTIFY_RATE_MAX_WAIT:
-            _LOGGER.info(
-                "Spotify API cooldown active: remaining_seconds=%d",
-                math.ceil(remaining),
-            )
-            raise spotipy.exceptions.SpotifyException(
-                429,
-                -1,
-                "Spotify API cooldown active",
-                headers={"Retry-After": str(math.ceil(remaining))},
-            )
-        if remaining > 0:
-            _LOGGER.debug("Waiting %.1fs for Spotify API cooldown", remaining)
-            time.sleep(remaining)
-        try:
-            return _spotify_request_once(method, *args, **kwargs)
-        except spotipy.exceptions.SpotifyException as error:
-            if error.http_status != 429 or error.reason == "QUOTA_EXCEEDED":
-                raise
-            header = (error.headers or {}).get("Retry-After")
-            delay = max(1, int(header)) if str(header).isdecimal() else 2**attempt
-            _record_spotify_cooldown(delay)
-            _LOGGER.warning(
-                "Spotify HTTP 429: attempt=%d/3 retry_after_seconds=%d",
-                attempt + 1,
-                delay,
-            )
-            if attempt == 2 or delay > _SPOTIFY_RATE_MAX_WAIT:
-                raise
-    raise RuntimeError("Spotify retry loop unexpectedly exhausted")
+    """Retry once on a definitive 401. A cooldown never schedules a replay."""
+    try:
+        return _spotify_request_once(method, *args, **kwargs)
+    except spotipy.exceptions.SpotifyException as error:
+        if error.http_status != 401:
+            raise
+        web_api_cooldown.check()
+        _LOGGER.warning("Spotify returned 401; refreshing token and retrying once")
+        refresh_spotify_token(force=True)
+        return _spotify_request_once(method, *args, **kwargs)
 
 
 def spotify_error_message(error):  # pylint: disable=too-many-return-statements
@@ -543,24 +498,25 @@ def spotify_error_message(error):  # pylint: disable=too-many-return-statements
 
     if isinstance(error, spotipy.exceptions.SpotifyException):
         _LOGGER.warning(
-            "Spotify API failed: HTTP %s, reason %s",
+            "Spotify API failed: HTTP %s",
             error.http_status,
-            error.reason or "unknown",
         )
         if error.http_status == 401:
             return "Spotify authorization was rejected. Ask the bot owner to reconnect."
         if error.http_status == 403:
             return spotify_forbidden_message(error)
         if error.http_status == 429:
-            if error.reason == "QUOTA_EXCEEDED":
-                return "Spotify Development Mode API quota exceeded. Try again later."
-            retry_after = (error.headers or {}).get("Retry-After", "")
-            if str(retry_after).isdecimal():
-                return (
-                    "Spotify is rate-limited. Try again in "
-                    f"{max(1, int(retry_after))} seconds."
-                )
-            return "Spotify is rate-limited. Try again shortly."
+            kind = (
+                "Spotify API quota exceeded."
+                if error.reason == QUOTA_EXCEEDED
+                else "Spotify is rate-limited."
+            )
+            delay = retry_after_seconds(error.headers)
+            return (
+                f"{kind} Try again in {delay} seconds."
+                if delay is not None
+                else f"{kind} Try again later."
+            )
 
     _LOGGER.error("Spotify request failed: %s", type(error).__name__)
     return "Spotify is unavailable. Try again later."
@@ -1220,34 +1176,75 @@ def get_now_playing_embed():  # pylint: disable=too-many-locals, too-many-statem
     return None
 
 
-async def autocomplete_tracks(_: discord.Interaction, current: str):
-    """Fetch Spotify search suggestions based on current input"""
-    if not current:
-        return []
+AUTOCOMPLETE_DEBOUNCE = 0.15
+AUTOCOMPLETE_BUDGET = 1.5
+_autocomplete_latest = {}
+_autocomplete_search = None
 
+
+async def _search_track_choices(current):
+    """Fetch one set of choices and keep errors out of optional suggestions."""
     try:
-        results = spotify_request(spotify.search, q=current, limit=5, type="track")
+        results = await asyncio.to_thread(
+            spotify_request, spotify.search, q=current, limit=5, type="track"
+        )
     except (
         spotipy.exceptions.SpotifyException,
         SpotifyOauthError,
         SpotifyAuthorizationRequired,
+        OSError,
     ) as error:
         spotify_error_message(error)
         return []
-
-    tracks = results.get("tracks", {}).get("items", [])
-
-    def truncate(text, max_length=100):
-        """data.choices.i.name: Must be between 1 and 100 in length."""
-        return text if len(text) <= max_length else text[:97] + "..."
-
+    tracks = (results or {}).get("tracks", {}).get("items", [])
     return [
         app_commands.Choice(
-            name=truncate(f"{track['artists'][0]['name']} - {track['name']}"),
+            name=(label if len(label) <= 100 else label[:97] + "..."),
             value=track["uri"],
         )
         for track in tracks
+        if (label := f"{track['artists'][0]['name']} - {track['name']}")
     ]
+
+
+async def autocomplete_tracks(interaction: discord.Interaction, current: str):
+    """Debounce stale input and share at most one running Spotify search."""
+    global _autocomplete_search  # pylint: disable=global-statement
+    requester = interaction.user.id
+    request = object()
+    _autocomplete_latest[requester] = request
+    current = current.strip()
+    try:
+        if not current:
+            return []
+        async with asyncio.timeout(AUTOCOMPLETE_BUDGET):
+            await asyncio.sleep(AUTOCOMPLETE_DEBOUNCE)
+            if _autocomplete_latest.get(requester) is not request:
+                return []
+            active = _autocomplete_search
+            if active is not None:
+                query, search = active
+                if query != current:
+                    return []
+            else:
+                search = asyncio.create_task(_search_track_choices(current))
+                _autocomplete_search = current, search
+
+                def forget(completed):
+                    """Release the worker slot when the thread actually finishes."""
+                    global _autocomplete_search  # pylint: disable=global-statement
+                    _autocomplete_search = None
+                    if not completed.cancelled() and completed.exception() is not None:
+                        _LOGGER.warning("Spotify autocomplete search failed")
+
+                search.add_done_callback(forget)
+            choices = await asyncio.shield(search)
+            return choices if _autocomplete_latest.get(requester) is request else []
+    except (TimeoutError, KeyError, TypeError, IndexError):
+        return []
+    finally:
+        if _autocomplete_latest.get(requester) is request:
+            _autocomplete_latest.pop(requester, None)
 
 
 @bot.tree.command(name="add", description="Add a song to the Spotify queue")
