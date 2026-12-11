@@ -50,6 +50,15 @@ from spotify_discord_auth import SpotifyAuthorizations, start_spotify_callback
 from spotify_errors import is_sonos_device_restriction, spotify_forbidden_message
 from spotify_grant_store import GrantChanged
 from spotify_notifications import SpotifyAuthNotifier
+from spotify_presentation import (
+    artist_names,
+    item_label,
+    queue_track_label,
+    search_tracks,
+    selection_embed,
+    sonos_playback_embed,
+    web_playback_embed,
+)
 from spotify_requests import QUOTA_EXCEEDED, retry_after_seconds, web_api_cooldown
 from spotipy.exceptions import SpotifyOauthError
 
@@ -69,6 +78,8 @@ LIB_LOG_LEVEL = os.getenv("LIB_LOG_LEVEL", "ERROR").upper()
 if LIB_LOG_LEVEL not in VALID_LOG_LEVELS:
     LIB_LOG_LEVEL = "ERROR"  # fallback to default
 DEBUG_ENABLED = LOG_LEVEL == "DEBUG" or LIB_LOG_LEVEL == "DEBUG"
+
+PRIVACY_URL = "https://github.com/ebertek/bjornify/blob/main/docs/spotify-privacy.md"
 
 # Get and validate configured log output
 LOG_OUTPUT_RAW = os.getenv("LOG_OUTPUT", "console")
@@ -133,6 +144,11 @@ _LOGGER.propagate = True  # Let messages bubble up to root
 # Apply lib log level to third-party modules
 for lib in ("asyncio", "discord", "soco", "spotipy", "urllib3"):
     logging.getLogger(lib).setLevel(LIB_LOG_LEVEL)
+for lib in ("soco", "urllib3"):
+    logger = logging.getLogger(lib)
+    logger.setLevel(max(logging.WARNING, logger.level))
+for lib in ("spotipy.client", "spotipy.oauth2"):
+    logging.getLogger(lib).disabled = True
 
 # These optional modules are irrelevant because neither bot uses voice.
 suppress_unused_discord_voice_notices()
@@ -183,42 +199,32 @@ def remember_playback(playback):
         return
     hint = {
         "id": device["id"],
-        "name": device["name"],
-        "type": device.get("type"),
         "restricted": bool(device.get("is_restricted")),
-        "is_playing": playback.get("is_playing"),
         "seen_at": time.monotonic(),
     }
     with _LAST_PLAYBACK_LOCK:
         if locally_disconnected():
             return
         _LAST_PLAYBACK = hint
-    _LOGGER.debug(
-        "Playback hint updated: name=%s type=%s restricted=%s state=%s",
-        hint["name"],
-        hint["type"],
-        hint["restricted"],
-        hint["is_playing"],
-    )
 
 
 def recent_playback_hint():
-    """Return a fresh snapshot of the last verified device, if any."""
+    """Return a fresh verified device and discard expired state."""
+    global _LAST_PLAYBACK  # pylint: disable=global-statement
     with _LAST_PLAYBACK_LOCK:
-        hint = dict(_LAST_PLAYBACK) if _LAST_PLAYBACK else None
-    if hint is None:
-        return None
-    age = time.monotonic() - hint["seen_at"]
-    _LOGGER.debug(
-        "Playback hint lookup: name=%s type=%s age_seconds=%.1f "
-        "restricted=%s last_playing=%s",
-        hint["name"],
-        hint["type"],
-        age,
-        hint["restricted"],
-        hint["is_playing"],
-    )
-    return hint if age <= SESSION_HINT_TTL else None
+        if (
+            _LAST_PLAYBACK
+            and time.monotonic() - _LAST_PLAYBACK["seen_at"] > SESSION_HINT_TTL
+        ):
+            _LAST_PLAYBACK = None
+        return dict(_LAST_PLAYBACK) if _LAST_PLAYBACK else None
+
+
+async def expire_playback_hint():
+    """Discard unused device hints even when nobody issues another command."""
+    while not bot.is_closed():
+        await asyncio.sleep(SESSION_HINT_TTL)
+        recent_playback_hint()
 
 
 def recover_missing_session(action, method):
@@ -242,9 +248,8 @@ def recover_missing_session(action, method):
         None,
     )
     _LOGGER.debug(
-        "Playback recovery action=%s cached_device=%s visible=%s",
+        "Playback recovery action=%s cached_device_visible=%s",
         action,
-        hint["name"],
         visible is not None,
     )
     try:
@@ -257,9 +262,8 @@ def recover_missing_session(action, method):
         )
         return spotify_error_message(error)
     _LOGGER.info(
-        "Playback recovery action=%s result=accepted device=%s visible=%s",
+        "Playback recovery action=%s result=accepted cached_device_visible=%s",
         action,
-        hint["name"],
         visible is not None,
     )
     return "✅"
@@ -274,12 +278,14 @@ class BjornifyBot(commands.Bot):  # pylint: disable=too-few-public-methods
         self.spotify_callback_server = None
         self.spotify_monitor_task = None
         self.spotify_local_state_task = None
+        self.playback_hint_task = None
 
     async def setup_hook(self):
         """Start the Spotify callback and sync slash commands to the guild."""
         self.spotify_callback_server = start_spotify_callback(spotify_authorizations)
         self.spotify_monitor_task = spotify_notifier.start()
         self.spotify_local_state_task = asyncio.create_task(monitor_local_grants())
+        self.playback_hint_task = asyncio.create_task(expire_playback_hint())
         guild_id_str = os.getenv("GUILD_ID")
         if guild_id_str:
             try:
@@ -413,7 +419,7 @@ async def spotify_connect(interaction):
     await interaction.response.send_message(
         "Open Spotify to authorize Björnify. After approval, "
         "the callback page will confirm the connection. "
-        "This link expires in 10 minutes.",
+        f"This link expires in 10 minutes. [Privacy and cleanup]({PRIVACY_URL})",
         view=view,
         ephemeral=True,
     )
@@ -466,7 +472,7 @@ async def spotify_connect_playback(interaction):
             "**Spotify Connect playback pairing**\n"
             f"Enter code **`{challenge['user_code']}`** at Spotify Pair and approve.\n"
             f"This private code expires within {challenge['expires_in']} seconds. "
-            "Björnify will update this message automatically."
+            f"Björnify will update this message automatically. [Privacy and cleanup]({PRIVACY_URL})"
         ),
         view=view,
     )
@@ -681,14 +687,12 @@ def wait_for_resumed_sonos_playback(original, attempts=4, interval=0.4):
             )
         if current.get("is_playing") is True:
             _LOGGER.debug(
-                "Sonos resume verified: room=%s attempts=%d",
-                expected_name,
+                "Sonos resume verified: attempts=%d",
                 attempt + 1,
             )
             return current
         _LOGGER.debug(
-            "Sonos resume pending: room=%s attempt=%d",
-            expected_name,
+            "Sonos resume pending: attempt=%d",
             attempt + 1,
         )
 
@@ -709,8 +713,18 @@ def _is_spotify_sonos_track(uri, metadata):
     )
 
 
-def find_playing_speaker(expected_name=None, allow_paused=False):
-    """Find one Spotify Sonos room, refusing ambiguous playback targets."""
+def _sonos_source(speaker, track):
+    """Apply the existing Spotify transport evidence to the current track."""
+    uri = track.get("uri") or ""
+    metadata = track.get("metadata") or ""
+    if uri.startswith("x-sonos-vli:"):
+        media = speaker.get_current_media_info()
+        metadata = f"{metadata} {media.get('CurrentURIMetaData') or ''}"
+    return _is_spotify_sonos_track(uri, metadata)
+
+
+def find_playing_speaker(expected_name=None, allow_paused=False, *, spotify_only=True):
+    """Find one matching Sonos room, with Spotify evidence for controls."""
     speakers = soco.discover(timeout=5) or set()
     matches = []
     for speaker in speakers:
@@ -720,26 +734,9 @@ def find_playing_speaker(expected_name=None, allow_paused=False):
             state = speaker.get_current_transport_info().get("current_transport_state")
             if state != "PLAYING" and not (allow_paused and state == "PAUSED_PLAYBACK"):
                 continue
-            track = speaker.get_current_track_info()
-            uri = track.get("uri", "")
-            metadata = track.get("metadata", "") or ""
-            media = (
-                speaker.get_current_media_info()
-                if uri.startswith("x-sonos-vli:")
-                else {}
-            )
-            source_metadata = (
-                str(metadata) + " " + str(media.get("CurrentURIMetaData") or "")
-            )
-            recognized = _is_spotify_sonos_track(uri, source_metadata)
-            _LOGGER.debug(
-                "Sonos candidate: name=%s state=%s transport=%s spotify_evidence=%s",
-                speaker.player_name,
-                state,
-                uri.split(":", 1)[0] if isinstance(uri, str) else "unknown",
-                recognized,
-            )
-            if recognized:
+            if not spotify_only or _sonos_source(
+                speaker, speaker.get_current_track_info()
+            ):
                 matches.append(speaker)
         except (
             OSError,
@@ -748,10 +745,9 @@ def find_playing_speaker(expected_name=None, allow_paused=False):
             AttributeError,
             soco.exceptions.SoCoException,
         ):
-            _LOGGER.debug("Could not inspect Sonos room %s", speaker.player_name)
+            _LOGGER.debug("Could not inspect Sonos room")
     _LOGGER.debug(
-        "Sonos discovery: expected room=%s, paused allowed=%s, matches=%d",
-        expected_name,
+        "Sonos discovery: paused allowed=%s, matches=%d",
         allow_paused,
         len(matches),
     )
@@ -794,16 +790,12 @@ def spotify_action_with_soco_fallback(
                 target = spotify_sonos_target(playback)
                 speaker = find_playing_speaker(target) if target else None
                 if speaker is not None:
-                    _LOGGER.debug(
-                        "Playback action=%s selected_sonos_room=%s",
-                        action_name,
-                        speaker.player_name,
-                    )
                     soco_action(speaker)
                     _LOGGER.info("%s via Sonos", action_name)
                     return "✅"
-            except Exception:  # pylint: disable=broad-exception-caught
-                _LOGGER.exception("Sonos fallback failed during %s", action_name)
+            # pylint: disable-next=broad-exception-caught
+            except Exception as failure:  # noqa: BLE001
+                _LOGGER.warning("Sonos fallback failed (%s)", type(failure).__name__)
                 return "The Sonos playback fallback failed."
             return (
                 "Spotify restricted this device and no active Sonos player was found."
@@ -811,15 +803,15 @@ def spotify_action_with_soco_fallback(
         return spotify_error_message(error)
     except (SpotifyOauthError, SpotifyAuthorizationRequired) as error:
         return spotify_error_message(error)
-    except Exception:  # pylint: disable=broad-exception-caught
-        _LOGGER.exception("Unexpected error during %s", action_name)
+    except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        _LOGGER.warning("Playback control failed (%s)", type(error).__name__)
         return "Playback control failed unexpectedly."
 
 
 @bot.event
 async def on_ready():
     """Bot logged in"""
-    _LOGGER.info("Logged in as %s", bot.user)
+    _LOGGER.info("Discord bot ready")
 
 
 @bot.command()
@@ -876,7 +868,9 @@ async def send_queue_followup(interaction, result):
     if result.outcome in (QueueOutcome.REJECTED, QueueOutcome.UNKNOWN):
         await interaction.followup.send(result.feedback, ephemeral=True)
     else:
-        message = await interaction.followup.send(result.feedback, wait=True)
+        message = await interaction.followup.send(
+            result.feedback, wait=True, ephemeral=True
+        )
         await message.delete(delay=10)
 
 
@@ -913,15 +907,16 @@ def _queue_via_connect(uri, playback, track_label):
 @bot.command(name="add")
 async def add_track(ctx, *, query: str):
     """Add a track to the Spotify playback queue."""
-    _LOGGER.debug("!add command by %s: %s", ctx.author.name, query)
     response = await asyncio.to_thread(player_add_item_to_playback_queue, query)
-    await ctx.send(response.feedback)
+    if response.outcome in (QueueOutcome.ACCEPTED, QueueOutcome.SENT):
+        await ctx.send(response.feedback, delete_after=10)
+    else:
+        await ctx.send(response.feedback)
 
 
 @bot.command(name="pause", aliases=["stop"])
 async def pause_track(ctx):
     """Pause the current Spotify playback."""
-    _LOGGER.debug("!pause command by %s", ctx.author.name)
     response = await asyncio.get_running_loop().run_in_executor(
         None, player_pause_playback
     )
@@ -933,7 +928,6 @@ async def pause_track(ctx):
 @bot.command(name="next", aliases=["skip"])
 async def skip_track(ctx):
     """Skip to the next Spotify track."""
-    _LOGGER.debug("!next command by %s", ctx.author.name)
     response = await asyncio.get_running_loop().run_in_executor(
         None, player_skip_to_next
     )
@@ -945,10 +939,9 @@ async def skip_track(ctx):
 @bot.command(name="np", help="Show the currently playing track")
 async def now_playing(ctx):
     """Show the currently playing track."""
-    _LOGGER.debug("!np command by %s", ctx.author.name)
     embed = await asyncio.to_thread(get_now_playing_embed)
     if embed:
-        await ctx.send(embed=embed)
+        await ctx.send(embed=embed, delete_after=60)
     else:
         await ctx.send("❌ Nothing is playing.")
 
@@ -969,11 +962,8 @@ def player_add_track(
     uri, artist=None, name=None
 ):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
     """Add the track to the playback queue."""
-    if artist and name:
-        _LOGGER.debug("Adding: %s - %s (%s)", artist, name, uri)
-    else:
-        _LOGGER.debug("Adding: %s", uri)
 
+    queued = queue_track_label(uri, artist, name)
     try:
         # GET /me/player
         playback_results = current_playback_with_retry("add")
@@ -1005,7 +995,6 @@ def player_add_track(
                 _LOGGER.info("Resumed paused Spotify playback on its current device")
 
             # Queue on the same active session after requesting resume.
-            queued = f"{artist} - {name}" if artist and name else uri
             try:
                 spotify_request(spotify.add_to_queue, uri)
             except spotipy.exceptions.SpotifyException as error:
@@ -1031,7 +1020,7 @@ def player_add_track(
                         f"Restricted Sonos queue fallback unavailable: {queue_error}"
                     )
             _LOGGER.debug("Queue path=spotify result=accepted")
-            _LOGGER.info("Queued: %s", queued)
+            _LOGGER.info("Spotify Web API queue request accepted")
             if was_paused:
                 return QueueResult(
                     f"Queued: {queued} (resumed paused playback)", QueueOutcome.ACCEPTED
@@ -1042,12 +1031,6 @@ def player_add_track(
         # starting its track on the last verified nonrestricted device.
         hint = recent_playback_hint()
         if hint is not None:
-            _LOGGER.info(
-                "Add recovery candidate=%s type=%s restricted=%s",
-                hint["name"],
-                hint["type"],
-                hint["restricted"],
-            )
             if not hint["restricted"]:
                 try:
                     spotify_request(
@@ -1055,49 +1038,29 @@ def player_add_track(
                     )
                 except spotipy.exceptions.SpotifyException as error:
                     _LOGGER.info(
-                        "Add recovery result=rejected device=%s http_status=%s",
-                        hint["name"],
+                        "Add recovery result=rejected http_status=%s",
                         error.http_status,
                     )
                     if error.http_status not in (403, 404):
                         raise
                 else:
-                    _LOGGER.info("Add recovery result=accepted device=%s", hint["name"])
-                    queued = f"{artist} - {name}" if artist and name else uri
+                    _LOGGER.info("Add recovery result=accepted")
                     return QueueResult(
                         f"Started playback: {queued}", QueueOutcome.ACCEPTED
                     )
             else:
-                _LOGGER.debug(
-                    "Add recovery skipping restricted cached device=%s", hint["name"]
-                )
+                _LOGGER.debug("Add recovery skipping restricted cached device")
 
         # GET /me/player/devices
         devices = spotify_request(spotify.devices)
         remaining = list((devices or {}).get("devices") or [])
-        _LOGGER.debug(
-            "Add fallback discovery: candidates=%s preferred_configured=%s",
-            [
-                {
-                    "name": d.get("name"),
-                    "type": d.get("type"),
-                    "active": d.get("is_active"),
-                    "restricted": d.get("is_restricted"),
-                    "has_id": bool(d.get("id")),
-                }
-                for d in remaining
-                if isinstance(d, dict)
-            ],
-            DEFAULT_DEVICE,
-        )
         while remaining:
             target = select_fallback_device({"devices": remaining}, DEFAULT_DEVICE)
             if not target:
                 break
             remaining.remove(target)
             _LOGGER.debug(
-                "Attempting fallback playback on device %s; candidates left=%d",
-                target.get("name"),
+                "Attempting fallback playback; candidates left=%d",
                 len(remaining),
             )
             try:
@@ -1113,12 +1076,7 @@ def player_add_track(
                     len(remaining),
                 )
                 continue
-            _LOGGER.info(
-                "Add fallback result=accepted device=%s type=%s",
-                target.get("name"),
-                target.get("type"),
-            )
-            queued = f"{artist} - {name}" if artist and name else uri
+            _LOGGER.info("Add fallback result=accepted")
             return QueueResult(f"Started playback: {queued}", QueueOutcome.ACCEPTED)
         _LOGGER.info("Add fallback result=no_usable_device")
         return QueueResult("No available devices to start playback.")
@@ -1128,8 +1086,8 @@ def player_add_track(
         SpotifyAuthorizationRequired,
     ) as error:
         return QueueResult(spotify_error_message(error))
-    except Exception:  # pylint: disable=broad-exception-caught
-        _LOGGER.exception("Unexpected error during add to queue")
+    except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        _LOGGER.warning("Add to queue failed (%s)", type(error).__name__)
         return QueueResult("Failed to add track to queue.")
 
 
@@ -1166,26 +1124,14 @@ def player_add_item_to_playback_queue(query):
     """Add the track to the playback queue if there are any search results"""
     try:
         generation = _web_search_generation()
-        # Get the top result for the query: GET tracks.items[0].uri
         if query.startswith("spotify:track:"):
-            track = _spotify_metadata(generation, spotify.track, query)
-            return _queue_search_result(
-                generation,
-                query,
-                ", ".join(artist["name"] for artist in track["artists"]),
-                track["name"],
-            )
-        search_results = _spotify_metadata(
-            generation, spotify.search, q=query, limit=1, type="track"
-        )
-        search_items = search_results["tracks"]["items"]
-
-        if len(search_items) > 0:
-            artist = search_items[0]["artists"][0]["name"]
-            name = search_items[0]["name"]
-            uri = search_items[0]["uri"]
-            _LOGGER.debug("Artist: %s, name: %s, uri: %s", artist, name, uri)
-            return _queue_search_result(generation, uri, artist, name)
+            track = _spotify_metadata(generation, spotify.track, query) or {}
+            return _queue_search_result(generation, query, artist_names(track), track.get("name"))
+        results = _spotify_metadata(generation, spotify.search, q=query, limit=1, type="track")
+        tracks = search_tracks(results)
+        if tracks:
+            track = tracks[0]
+            return _queue_search_result(generation, track["uri"], artist_names(track), track.get("name"))
 
         _LOGGER.debug("No search results")
         return QueueResult("No search results.")
@@ -1196,8 +1142,8 @@ def player_add_item_to_playback_queue(query):
         GrantChanged,
     ) as error:
         return QueueResult(spotify_error_message(error))
-    except Exception:  # pylint: disable=broad-exception-caught
-        _LOGGER.exception("Unexpected error during add to queue")
+    except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        _LOGGER.warning("Add to queue failed (%s)", type(error).__name__)
         return QueueResult("Failed to add track to queue.")
 
 
@@ -1219,70 +1165,22 @@ def player_pause_playback():
     )
 
 
-def get_now_playing_embed():  # pylint: disable=too-many-locals, too-many-statements
-    """Try to get now playing info from Spotify, fall back to SoCo."""
-    _LOGGER.debug("Checking Spotify current playback...")
+def get_now_playing_embed():
+    """Get usable Spotify playback details or inspect one playing Sonos room."""
     spotify_problem = None
     playback = None
-    # Try Spotify first
     try:
-        playback = spotify_request(spotify.current_playback)
-        if playback is not None:
+        playback = spotify_request(
+            spotify.current_playback, additional_types="track,episode"
+        )
+        if playback:
             remember_playback(playback)
-        if playback is None:
-            _LOGGER.debug("Spotify returned no playback (None)")
-            raise ValueError("No active Spotify playback")
-
-        item = playback.get("item")
-        if not item:
-            _LOGGER.debug("Spotify playback has no 'item' field")
-            raise ValueError("Spotify playback item missing.")
-
-        artist = ", ".join(a["name"] for a in item["artists"])
-        title = item["name"]
-        album = item["album"]["name"]
-        url = item["external_urls"]["spotify"]
-        image_url = item["album"]["images"][0]["url"]
-        progress_ms = playback["progress_ms"]
-        duration_ms = item["duration_ms"]
-        device = playback.get("device", {}).get("name", "Unknown Device")
-        is_playing = playback.get("is_playing", False)
-
-        _LOGGER.info(
-            "Spotify: '%s' by %s [%s] on %s — %d ms into %d ms",
-            title,
-            artist,
-            album,
-            device,
-            progress_ms,
-            duration_ms,
-        )
-
-        # Compute progress
-        progress_min = int(progress_ms / 60000)
-        progress_sec = int((progress_ms % 60000) / 1000)
-        duration_min = int(duration_ms / 60000)
-        duration_sec = int((duration_ms % 60000) / 1000)
-
-        status_emoji = "▶️" if is_playing else "⏸️"
-
-        # Best-effort queue position via context
-        context = playback.get("context")
-        context_type = context.get("type") if isinstance(context, dict) else ""
-        queue_info = f"📦 Context: *{context_type}*" if context_type else ""
-
-        description = (
-            f"{status_emoji} **Now Playing on {device}:** [{artist} – {title}]({url})\n"
-            f"💿 Album: *{album}*\n"
-            f"⏱️ {progress_min}:{progress_sec:02d} / {duration_min}:{duration_sec:02d}\n"
-            f"{queue_info}"
-        )
-
-        embed = discord.Embed(description=description)
-        embed.set_thumbnail(url=image_url)
-        return embed
-
-    # Best-effort Spotify lookup: fall back to Sonos on any API or payload error.
+            if (
+                playback.get("item")
+                or playback.get("currently_playing_type") == "ad"
+                or (playback.get("device") and not spotify_sonos_target(playback))
+            ):
+                return web_playback_embed(playback)
     except (
         SpotifyOauthError,
         SpotifyAuthorizationRequired,
@@ -1290,59 +1188,28 @@ def get_now_playing_embed():  # pylint: disable=too-many-locals, too-many-statem
     ) as error:
         spotify_problem = spotify_error_message(error)
     except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        _LOGGER.debug("Spotify now playing lookup failed: %s", type(error).__name__)
+        _LOGGER.debug("Spotify now playing lookup failed (%s)", type(error).__name__)
 
-    # Only show Sonos metadata when a unique room can be identified.
-    _LOGGER.debug("Trying Sonos fallback...")
     try:
-        target = spotify_sonos_target(playback) if isinstance(playback, dict) else None
-        speaker = find_playing_speaker(target) if target else find_playing_speaker()
-        if not speaker:
-            _LOGGER.debug("No Sonos speaker found")
-            return None
+        target = spotify_sonos_target(playback)
+        speaker = find_playing_speaker(target, spotify_only=False)
+        if speaker is not None:
+            track = speaker.get_current_track_info() or {}
+            transport = speaker.get_current_transport_info()
+            return sonos_playback_embed(
+                track,
+                speaker.player_name,
+                track.get("position") or transport.get("current_position"),
+                spotify_source=_sonos_source(speaker, track),
+            )
+    except Exception as error:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        _LOGGER.debug("SoCo now playing lookup failed (%s)", type(error).__name__)
 
-        track_info = speaker.get_current_track_info()
-        title = track_info.get("title", "Unknown Title")
-        artist = track_info.get("artist", "Unknown Artist")
-        album = track_info.get("album", "Unknown Album")
-        duration = track_info.get("duration", 0)
-        position = speaker.get_current_transport_info().get("current_position", "0:00")
-        album_art_uri = track_info.get("album_art_uri", "")
-        album_art_url = (
-            speaker.get_album_art_full_uri(album_art_uri) if album_art_uri else None
-        )
-
-        device = speaker.player_name
-
-        _LOGGER.info(
-            "Sonos: '%s' by %s [%s] on %s (%s / %s)",
-            title,
-            artist,
-            album,
-            device,
-            position,
-            duration,
-        )
-
-        description = (
-            f"📡 **Sonos Playback on {device}:** {artist} – {title}\n"
-            f"💿 Album: *{album}*\n"
-            f"⏱️ {position} / {duration}"
-        )
-
-        embed = discord.Embed(description=description)
-        if album_art_url:
-            embed.set_thumbnail(url=album_art_url)
-        return embed
-
-    # A failed fallback must not interrupt the Discord command.
-    except Exception as e:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-        _LOGGER.debug("SoCo now playing fallback failed: %s", e)
-
-    if spotify_problem:
-        return discord.Embed(description=f"❌ {spotify_problem}")
-
-    return None
+    if playback:
+        return web_playback_embed(playback)
+    return (
+        discord.Embed(description=f"❌ {spotify_problem}") if spotify_problem else None
+    )
 
 
 AUTOCOMPLETE_DEBOUNCE = 0.15
@@ -1379,14 +1246,13 @@ async def _search_track_choices(generation, current):
     ) as error:
         spotify_error_message(error)
         return []
-    tracks = (results or {}).get("tracks", {}).get("items", [])
     return [
         app_commands.Choice(
             name=(label if len(label) <= 100 else label[:97] + "..."),
             value=track["uri"],
         )
-        for track in tracks
-        if (label := f"{track['artists'][0]['name']} - {track['name']}")
+        for track in search_tracks(results)
+        if (label := item_label(track))
     ]
 
 
@@ -1450,23 +1316,18 @@ async def add_slash(
     If the input is a Spotify URI, it will be queued directly.
     If it's a plain search string, the bot will show a dropdown of top results.
     """
-    _LOGGER.debug("/add command by %s", interaction.user.name)
 
     def truncate(text: str, max_length: int = 100) -> str:
         return text if len(text) <= max_length else text[:97] + "..."
 
     # If input is already a URI, defer before a potentially slow Connect write.
     if query.startswith("spotify:track:"):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         try:
             generation = _web_search_generation()
-            track = await asyncio.to_thread(
-                _spotify_metadata, generation, spotify.track, query
-            )
-            title = track["name"]
-            artist = ", ".join(a["name"] for a in track["artists"])
+            track = await asyncio.to_thread(_spotify_metadata, generation, spotify.track, query) or {}
             result = await asyncio.to_thread(
-                _queue_search_result, generation, query, artist, title
+                _queue_search_result, generation, query, artist_names(track), track.get("name")
             )
             await send_queue_followup(interaction, result)
         except (
@@ -1480,7 +1341,7 @@ async def add_slash(
             )
         return
 
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=True)
     try:
         generation = _web_search_generation()
         results = await asyncio.to_thread(
@@ -1492,7 +1353,7 @@ async def add_slash(
             type="track",
         )
         _check_web_search_generation(generation)
-        tracks = results.get("tracks", {}).get("items", [])
+        tracks = search_tracks(results)
 
         if not tracks:
             await interaction.followup.send("❌ No results found.", ephemeral=True)
@@ -1506,9 +1367,7 @@ async def add_slash(
             def __init__(self, parent_view: discord.ui.View):
                 options = [
                     discord.SelectOption(
-                        label=truncate(
-                            f"{track['artists'][0]['name']} - {track['name']}"
-                        ),
+                        label=truncate(item_label(track)),
                         value=track["uri"],
                     )
                     for track in tracks
@@ -1538,14 +1397,15 @@ async def add_slash(
                 self.submitting = True
                 uri = self.values[0]
                 try:
-                    await interaction_dropdown.response.defer()
-                    track = await asyncio.to_thread(
-                        _spotify_metadata, generation, spotify.track, uri
-                    )
-                    title = track["name"]
-                    artist = ", ".join(a["name"] for a in track["artists"])
+                    await interaction_dropdown.response.defer(ephemeral=True)
+                    track = next((item for item in tracks if item["uri"] == uri), None)
+                    if track is None:
+                        await interaction_dropdown.followup.send(
+                            "❌ Selection expired.", ephemeral=True
+                        )
+                        return
                     result = await asyncio.to_thread(
-                        _queue_search_result, generation, uri, artist, title
+                        _queue_search_result, generation, uri, artist_names(track), track.get("name")
                     )
                     self.disabled = result.outcome is not QueueOutcome.REJECTED
                     await send_queue_followup(interaction_dropdown, result)
@@ -1573,13 +1433,23 @@ async def add_slash(
             message: discord.Message | None
 
             def __init__(self):
-                super().__init__()
+                super().__init__(timeout=60)
                 self.message = None
+
+            async def on_timeout(self):
+                """Remove the private temporary list after the selection expires."""
+                if self.message is not None:
+                    with suppress(discord.HTTPException):
+                        await self.message.delete()
 
         view = FallbackDropdownView()
         view.add_item(FallbackDropdown(parent_view=view))
         view.message = await interaction.followup.send(
-            "Select a track:", view=view, ephemeral=True, wait=True
+            "Select a track:",
+            embed=selection_embed(tracks),
+            view=view,
+            ephemeral=True,
+            wait=True,
         )
 
     except (
@@ -1596,7 +1466,6 @@ async def add_slash(
 @bot.tree.command(name="pause", description="Pause the current playback")
 async def pause_slash(interaction: discord.Interaction):
     """Slash command to pause Spotify playback."""
-    _LOGGER.debug("/pause command by %s", interaction.user.name)
     await interaction.response.defer(ephemeral=True)
     response = await asyncio.to_thread(player_pause_playback)
     await interaction.followup.send(
@@ -1608,7 +1477,6 @@ async def pause_slash(interaction: discord.Interaction):
 @bot.tree.command(name="next", description="Skip to the next track")
 async def next_slash(interaction: discord.Interaction):
     """Slash command to skip to the next track on Spotify."""
-    _LOGGER.debug("/next command by %s", interaction.user.name)
     await interaction.response.defer(ephemeral=True)
     response = await asyncio.to_thread(player_skip_to_next)
     await interaction.followup.send(
@@ -1620,11 +1488,13 @@ async def next_slash(interaction: discord.Interaction):
 @bot.tree.command(name="np", description="Show the currently playing track")
 async def np_slash(interaction: discord.Interaction):
     """Slash command to show the currently playing track."""
-    _LOGGER.debug("/np command by %s", interaction.user.name)
     await interaction.response.defer(ephemeral=True)
     embed = await asyncio.to_thread(get_now_playing_embed)
     if embed:
-        await interaction.followup.send(embed=embed)
+        message = await interaction.followup.send(
+            embed=embed, wait=True, ephemeral=True
+        )
+        await message.delete(delay=60)
     else:
         await interaction.followup.send("❌ Nothing is playing.")
 
@@ -1638,7 +1508,11 @@ async def main():
 async def shutdown():
     """Handle graceful shutdown of the bot."""
     _LOGGER.info("Received stop signal. Shutting down gracefully...")
-    for task in (bot.spotify_monitor_task, bot.spotify_local_state_task):
+    for task in (
+        bot.spotify_monitor_task,
+        bot.spotify_local_state_task,
+        bot.playback_hint_task,
+    ):
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):

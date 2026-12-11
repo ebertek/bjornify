@@ -695,6 +695,142 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         self.assertIn("Sonos Playback on Living Room", embed.description)
         self.assertIn("Artist", embed.description)
 
+    def test_now_playing_handles_partial_spotify_tracks_and_episodes(self):
+        """Sparse payloads still render usable metadata, with Spotify links."""
+        episode_uri = "spotify:episode:" + "B" * 22
+        track_uri = "spotify:track:" + "A" * 22
+        for item, name in (
+            (
+                {
+                    "uri": track_uri,
+                    "name": "Sparse track",
+                    "artists": [],
+                    "album": {"images": []},
+                },
+                "Sparse track",
+            ),
+            (
+                {
+                    "uri": episode_uri,
+                    "name": "Podcast episode",
+                    "show": {"name": "Synthetic show"},
+                },
+                "Podcast episode",
+            ),
+            (None, "Item details unavailable"),
+        ):
+            with self.subTest(item=item):
+                self.spotify.current_playback.return_value = {
+                    "item": item,
+                    "device": None,
+                    "progress_ms": None,
+                    "is_playing": True,
+                }
+                with patch.object(
+                    self.bjornify, "find_playing_speaker", return_value=None
+                ):
+                    embed = self.bjornify.get_now_playing_embed()
+                self.assertIn(name, embed.description)
+                self.assertEqual(embed.author.name, "Spotify")
+                self.assertIsNotNone(embed.author.icon_url)
+                self.assertIsNone(embed.thumbnail.url)
+                if item:
+                    self.assertIn("https://open.spotify.com/", embed.description)
+
+    def test_now_playing_attributes_only_recognized_sonos_source(self):
+        """A neutral Sonos embed exposes no local artwork URLs or Spotify mark."""
+        speaker = MagicMock(player_name="Test room")
+        speaker.get_current_transport_info.return_value = {}
+        self.spotify.current_playback.return_value = None
+        for is_spotify in (False, True):
+            with self.subTest(is_spotify=is_spotify):
+                speaker.get_current_track_info.return_value = {
+                    "title": "Synthetic track",
+                    "uri": (
+                        "x-sonos-spotify:spotify%3atrack%3a" + "A" * 22
+                        if is_spotify
+                        else "x-sonosapi-stream:local"
+                    ),
+                    "album_art_uri": (
+                        "http://192.168.1.1/art"
+                        if not is_spotify
+                        else "https://i.scdn.co/image/test"
+                    ),
+                }
+                with patch.object(
+                    self.bjornify, "find_playing_speaker", return_value=speaker
+                ):
+                    embed = self.bjornify.get_now_playing_embed()
+                self.assertEqual(embed.author.name, "Spotify" if is_spotify else None)
+                if is_spotify:
+                    self.assertIn("https://open.spotify.com/track/", embed.description)
+                    self.assertEqual(
+                        embed.thumbnail.url, "https://i.scdn.co/image/test"
+                    )
+                else:
+                    self.assertIsNone(embed.thumbnail.url)
+
+    def test_playback_failure_logs_omit_provider_payload(self):
+        """Raw provider errors must stay out of music logs even in debug mode."""
+        self.spotify.current_playback.side_effect = SpotifyException(
+            403,
+            -1,
+            "synthetic-private-device",
+            reason="synthetic-private-reason",
+        )
+        with self.assertLogs("bjornify", level="DEBUG") as logged:
+            result = self.bjornify.player_add_track(
+                "spotify:track:fake", "private-artist", "private-title"
+            )
+        self.assertIn("denied", result.message)
+        self.assertNotIn("private-", "\n".join(logged.output))
+
+    def test_playback_hint_is_cleared_on_expiry(
+        self,
+    ):  # pylint: disable=protected-access
+        """An expired private device ID is released from memory."""
+        with patch.object(self.bjornify.time, "monotonic", side_effect=[100, 1000]):
+            self.bjornify.remember_playback(
+                {"device": {"id": "test-private", "name": "test-room"}}
+            )
+            self.assertIsNone(self.bjornify.recent_playback_hint())
+        self.assertIsNone(self.bjornify._LAST_PLAYBACK)
+
+    def test_search_selection_labels_partial_tracks_with_content_links(self):
+        """Unknown artists are allowed and episodes cannot become queue choices."""
+        uri = "spotify:track:" + "A" * 22
+        self.spotify.search.return_value = {
+            "tracks": {
+                "items": [
+                    {"uri": uri, "name": "Synthetic title", "artists": []},
+                    {
+                        "uri": "spotify:episode:" + "B" * 22,
+                        "name": "Episode",
+                        "type": "episode",
+                    },
+                    None,
+                ]
+            }
+        }
+        interaction = MagicMock()
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock(
+            return_value=MagicMock(delete=AsyncMock())
+        )
+
+        async def scenario():
+            choices = await self.bjornify.autocomplete_tracks(interaction, "Sample")
+            self.assertEqual([choice.value for choice in choices], [uri])
+            await self.bjornify.add_slash.callback(interaction, query="Sample")
+            modal = interaction.followup.send.await_args.kwargs
+            self.assertEqual(modal["embed"].author.name, "Spotify")
+            self.assertIn("https://open.spotify.com/track/", modal["embed"].description)
+            self.assertEqual(len(modal["view"].children[0].options), 1)
+            await modal["view"].on_timeout()
+            interaction.followup.send.return_value.delete.assert_awaited_once()
+
+        asyncio.run(scenario())
+
     def test_add_command_sends_queue_result(self):
         """The Discord text command sends the queue helper's response."""
         context = MagicMock()
@@ -710,7 +846,9 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             asyncio.run(self.bjornify.add_track.callback(context, query="Song"))
 
         add.assert_called_once_with("Song")
-        context.send.assert_awaited_once_with("✅ Queued: Artist - Song")
+        context.send.assert_awaited_once_with(
+            "✅ Queued: Artist - Song", delete_after=10
+        )
 
     def test_add_command_forwards_queue_failure(self):
         """A handled Spotify error reaches Discord as a readable response."""
@@ -1109,7 +1247,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             asyncio.run(
                 self.bjornify.add_slash.callback(interaction, query="spotify:track:123")
             )
-        interaction.response.defer.assert_awaited_once()
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
         interaction.followup.send.assert_awaited_once_with(
             "❌ Spotify denied access (403).", ephemeral=True
         )

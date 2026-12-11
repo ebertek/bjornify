@@ -104,6 +104,10 @@ filesystem permissions for the chosen numeric IDs.
 
 The image also includes `hass.py`, a Discord bot for Home Assistant conversations. Configure `HASS_DISCORD_BOT_TOKEN`, `HASS_CHANNEL_ID`, `HA_URL`, and `HA_ACCESS_TOKEN` to use it.
 
+## Privacy
+
+Björnify stores Spotify grants in the private secrets volume and uses search and playback metadata to fulfill Discord commands. Slash playback details are private to the requester. Prefix commands and their replies are visible in the channel while present. See [privacy and data cleanup](docs/spotify-privacy.md) before connecting Spotify.
+
 ## Support
 
 [Open an issue](https://github.com/ebertek/bjornify/issues) with the command, steps to reproduce, and relevant logs. Remove credentials and other private data before sharing.
