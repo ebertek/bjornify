@@ -252,7 +252,7 @@ def queue_restricted_sonos(
     except OSError as error:
         raise ConnectQueueError("Spotify Connect could not start.") from error
     except subprocess.TimeoutExpired as error:
-        raise ConnectQueueUncertain("Spotify Connect timed out.") from error
+        raise ConnectQueueUncertain from error
 
     _check_preflight_status(completed)
     if completed.returncode != 0 or not completed.stdout.startswith(
@@ -264,8 +264,6 @@ def queue_restricted_sonos(
             "Restricted-Sonos queue command failed (exit status %d)",
             completed.returncode,
         )
-        raise ConnectQueueUncertain(
-            "Spotify Connect did not confirm the queue request."
-        )
+        raise ConnectQueueUncertain
     _LOGGER.info("Spotify Connect acknowledged one queue request")
     return True

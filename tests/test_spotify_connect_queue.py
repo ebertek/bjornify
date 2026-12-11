@@ -10,6 +10,7 @@ import subprocess
 import sys
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -213,15 +214,11 @@ class ConnectQueueTests(unittest.TestCase):
         def run(*_args, **kwargs):
             descriptor = kwargs["pass_fds"][0]
             self.assertEqual(os.pread(descriptor, 1, 0), b"0")
-            gate.record(
-                connect_queue.SpotifyException(
-                    429,
-                    -1,
-                    "quota",
-                    reason="QUOTA_EXCEEDED",
-                    headers={"Retry-After": "30"},
-                )
+            throttle = connect_queue.SpotifyException(
+                429, -1, "quota", reason="QUOTA_EXCEEDED", headers={"Retry-After": "30"}
             )
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(gate.record, throttle).result(timeout=2)
             self.assertEqual(os.pread(descriptor, 1, 0), b"1")
             return subprocess.CompletedProcess([], 1, "WEB_API_COOLDOWN\n", "")
 

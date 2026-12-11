@@ -11,7 +11,10 @@ def is_sonos_device_restriction(error):
     if reason not in ("", "UNKNOWN"):
         return False
     # Spotipy prefixes the provider message with "<request URL>:\n ".
-    detail = str(error.msg or "").rsplit("\n", 1)[-1].strip().lower().rstrip(".")
+    detail = str(error.msg or "")
+    if detail.startswith("https://api.spotify.com/"):
+        _, _, detail = detail.partition(":\n")
+    detail = detail.strip().lower().rstrip(".")
     return detail in {"restricted device", "player command failed: restricted device"}
 
 

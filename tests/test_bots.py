@@ -233,7 +233,10 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         }
         self.spotify.current_playback.return_value = playback
         self.spotify.add_to_queue.side_effect = SpotifyException(
-            403, -1, "Restricted device"
+            403,
+            -1,
+            "https://api.spotify.com/v1/me/player/queue:\n "
+            "Player command failed: Restricted device",
         )
         with patch.object(
             self.bjornify, "queue_restricted_sonos", return_value=True
@@ -282,6 +285,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             ("POLICY_VIOLATION", "Policy restriction violated on restricted device"),
             ("INSUFFICIENT_SCOPE", "Restricted device"),
             (None, "Permission denied for restricted device"),
+            (None, "Permission denied for client or scope\nRestricted device"),
         ):
             with self.subTest(reason=reason, message=message):
                 self.spotify.add_to_queue.side_effect = SpotifyException(
