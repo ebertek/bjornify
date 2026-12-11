@@ -798,7 +798,8 @@ async def send_queue_followup(interaction, result):
     if result.outcome in (QueueOutcome.REJECTED, QueueOutcome.UNKNOWN):
         await interaction.followup.send(result.feedback, ephemeral=True)
     else:
-        await interaction.followup.send(result.feedback, delete_after=10)
+        message = await interaction.followup.send(result.feedback, wait=True)
+        await message.delete(delay=10)
 
 
 @bot.command(name="add")
