@@ -10,12 +10,16 @@ import importlib
 import ipaddress
 import json
 import logging
-import os
 import re
 import subprocess
 
 import requests
 import soco
+from connect_playback_auth import (
+    PlaybackGrantRequired,
+    PlaybackOAuthConfigurationError,
+    connect_fallback_enabled,
+)
 from spotify_requests import QUOTA_EXCEEDED, web_api_cooldown
 from spotipy.exceptions import SpotifyException
 
@@ -43,11 +47,6 @@ class ConnectQueueError(RuntimeError):
 
 class ConnectQueueUncertain(ConnectQueueError):
     """The subprocess may have sent a write; the caller must not replay it."""
-
-
-def connect_fallback_enabled():
-    """Report the existing queue-only switch."""
-    return os.getenv("BJORNIFY_CONNECT_ENABLED", "true").lower() in {"true", "1", "yes"}
 
 
 def private_sonos_ip(value):
@@ -208,6 +207,10 @@ def queue_restricted_sonos(
     playback_auth = importlib.import_module("connect_playback_auth")
     try:
         grant = playback_auth.valid_grant()
+    except PlaybackGrantRequired as error:
+        raise ConnectQueueError("Connect playback needs to be paired again.") from error
+    except PlaybackOAuthConfigurationError as error:
+        raise ConnectQueueError("Spotify rejected the Connect OAuth client configuration.") from error
     except (
         ValueError,
         TypeError,
@@ -216,7 +219,7 @@ def queue_restricted_sonos(
         requests.RequestException,
     ) as error:
         raise ConnectQueueError(
-            "Connect playback authorization is missing or expired; pair Spotify again."
+            "Connect playback authorization is temporarily unavailable."
         ) from error
     playback_token = grant.get("access_token")
     if not isinstance(playback_token, str) or not playback_token:

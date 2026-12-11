@@ -1142,21 +1142,50 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
                 self.bjornify.bot, "is_owner", new_callable=AsyncMock
             ) as owner,
             patch.object(self.bjornify, "playback_grant_status") as status,
-            patch.object(self.bjornify, "auth_manager") as auth,
+            patch.object(
+                self.bjornify,
+                "web_grant_status",
+                return_value="Refresh expiry unknown.",
+            ),
+            patch.dict(os.environ, {"BJORNIFY_CONNECT_ENABLED": "false"}),
         ):
             owner.return_value = True
             status.return_value = "Connected (playback grant saved)."
-            auth.cache_handler.get_cached_token.return_value = {
-                "refresh_token": "webapi-private-refresh-secret"
-            }
             asyncio.run(self.bjornify.spotify_status.callback(interaction))
         output = interaction.response.send_message.await_args.args[0]
         self.assertIn("Spotify Web API", output)
         self.assertIn("Spotify Connect playback", output)
-        self.assertNotIn("webapi-private-refresh-secret", output)
+        self.assertIn("**Sonos queue fallback:** disabled", output)
         self.assertTrue(
             interaction.response.send_message.await_args.kwargs["ephemeral"]
         )
+
+    def test_only_discord_owner_can_disconnect_selected_grant(self):
+        """Disconnect shares the existing owner check and private response."""
+        for is_owner in (False, True):
+            with self.subTest(is_owner=is_owner):
+                interaction = MagicMock()
+                interaction.response.send_message = AsyncMock()
+                interaction.response.defer = AsyncMock()
+                interaction.followup.send = AsyncMock()
+                with (
+                    patch.object(
+                        self.bjornify.bot, "is_owner", AsyncMock(return_value=is_owner)
+                    ),
+                    patch.object(self.bjornify, "disconnect_grants") as disconnect,
+                ):
+                    choice = self.bjornify.app_commands.Choice(name="web", value="web")
+                    asyncio.run(
+                        self.bjornify.spotify_disconnect.callback(interaction, choice)
+                    )
+                if is_owner:
+                    disconnect.assert_called_once_with("web")
+                    self.assertTrue(
+                        interaction.followup.send.await_args.kwargs["ephemeral"]
+                    )
+                else:
+                    disconnect.assert_not_called()
+                    interaction.response.send_message.assert_awaited_once()
 
     def test_slash_pause_does_not_claim_success_on_failure(self):
         """Pause slash command reports authentication failures accurately."""

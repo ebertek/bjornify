@@ -29,11 +29,20 @@ ALERT_TEXT = (
 class SpotifyAuthNotifier:
     """Send at most one persistent owner alert per disconnected period."""
 
-    def __init__(self, bot, auth_manager, *, marker_path=ALERT_MARKER, channel_id=None):
+    def __init__(
+        self,
+        bot,
+        auth_manager,
+        *,
+        marker_path=ALERT_MARKER,
+        channel_id=None,
+        is_disconnected=None,
+    ):
         self.bot = bot
         self.auth_manager = auth_manager
         self.marker_path = Path(marker_path)
         self.channel_id = channel_id
+        self.is_disconnected = is_disconnected or (lambda: False)
         self._lock = asyncio.Lock()
         self._loop = None
 
@@ -65,7 +74,14 @@ class SpotifyAuthNotifier:
             await asyncio.to_thread(self._check_cached_authorization)
         except SpotifyAuthorizationRequired:
             await self.send_alert()
-        except (SpotifyOauthError, requests.RequestException, OSError) as error:
+        except (
+            SpotifyOauthError,
+            requests.RequestException,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+        ) as error:
             # Do not mistake a temporary Spotify outage for expired authorization.
             _LOGGER.warning(
                 "Could not verify Spotify authorization (%s); will retry",
@@ -76,6 +92,8 @@ class SpotifyAuthNotifier:
 
     def _check_cached_authorization(self):
         """Read the shared Spotipy cache and validate access when needed."""
+        if self.is_disconnected():
+            return
         token = self.auth_manager.cache_handler.get_cached_token()
         if not token or not token.get("refresh_token"):
             raise SpotifyAuthorizationRequired("Spotify needs to be reconnected")
@@ -85,20 +103,24 @@ class SpotifyAuthNotifier:
     async def send_alert(self):
         """DM the app owner, with the configured command channel as fallback."""
         async with self._lock:
-            if self.marker_path.exists():
-                return
             try:
+                if self.marker_path.exists() or self.is_disconnected():
+                    return
                 await self._send_to_discord()
             except (
                 discord.DiscordException,
                 OSError,
                 ValueError,
                 AttributeError,
+                TypeError,
+                KeyError,
             ) as error:
                 _LOGGER.warning(
                     "Unable to deliver Spotify reauthorization notice (%s)",
                     type(error).__name__,
                 )
+                return
+            if self.is_disconnected():
                 return
             self.marker_path.touch(mode=0o600)
             _LOGGER.info("Spotify reauthorization notice delivered to Discord owner")

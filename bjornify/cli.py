@@ -12,6 +12,7 @@ import connect_playback_auth
 import requests
 import soco
 import spotify_auth
+from spotify_disconnect import DISCONNECT_NOTE, GRANT_CHOICES, disconnect_grants
 
 
 def sonos_devices(full=False):
@@ -58,6 +59,11 @@ def build_parser():
     spotify = groups.add_parser("spotify", help="Personal Spotify Web API")
     spotify_commands = spotify.add_subparsers(dest="command", required=True)
     spotify_commands.add_parser("authorize", help="Interactive Web API OAuth")
+    spotify_commands.add_parser("status", help="Local Web API and Connect status")
+    disconnect = spotify_commands.add_parser(
+        "disconnect", help="Forget local Spotify credentials"
+    )
+    disconnect.add_argument("grant", choices=GRANT_CHOICES)
     spotify_diagnostics = spotify_commands.add_parser(
         "diagnostics", help="Available devices and current playback"
     )
@@ -82,10 +88,31 @@ def build_parser():
     return parser
 
 
+def spotify_disconnect(selection):
+    """Report a local disconnect without printing sensitive paths."""
+    try:
+        disconnect_grants(selection)
+    except (OSError, ValueError, TypeError, KeyError):
+        print(
+            "Local Spotify disconnect could not complete. "
+            "Check cache permissions and retry.",
+            file=sys.stderr,
+        )
+        return 1
+    print(DISCONNECT_NOTE)
+    return 0
+
+
 def main(argv=None):
     """Dispatch an explicit command without duplicating auth/error handling."""
     parsed = build_parser().parse_args(argv)
     if parsed.group == "spotify":
+        if parsed.command == "disconnect":
+            return spotify_disconnect(parsed.grant)
+        if parsed.command == "status":
+            print("Web API:", spotify_auth.web_grant_status())
+            connect_playback_auth.status()
+            return 0
         args = [parsed.command]
         if parsed.command == "diagnostics" and parsed.full:
             args.append("--full")

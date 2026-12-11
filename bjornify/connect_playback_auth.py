@@ -9,11 +9,11 @@ import importlib
 import json
 import os
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 import requests
+from spotify_grant_store import GrantChanged, GrantStore, write_private_json
 
 # The Spotify desktop client identity used by librespot's Linux SessionConfig.
 # Spotify currently enables the OAuth device-code flow for this client.
@@ -43,6 +43,28 @@ KNOWN_ERRORS = {
 }
 
 
+class PlaybackGrantRequired(ValueError):
+    """The saved Connect grant is missing, expired or revoked."""
+
+
+class PlaybackOAuthConfigurationError(ValueError):
+    """Spotify rejected the Connect OAuth client configuration."""
+
+
+class PlaybackOAuthUnavailable(ValueError):
+    """Connect token refresh failed without invalidating the saved grant."""
+
+
+def connect_fallback_enabled():
+    """Report the existing queue-only switch."""
+    return os.getenv("BJORNIFY_CONNECT_ENABLED", "true").lower() in {"true", "1", "yes"}
+
+
+def grant_store():
+    """Use the state file beside the independent Connect authorization cache."""
+    return GrantStore(CACHE_PATH)
+
+
 def spotify_post(url, fields):
     """Submit only form fields to fixed Spotify OAuth endpoints."""
     if url not in (DEVICE_AUTHORIZE_URL, TOKEN_URL):
@@ -55,20 +77,23 @@ def spotify_post(url, fields):
     )
     if len(response.content) > MAX_RESPONSE_BYTES:
         raise ValueError("OAuth response exceeded the configured size limit.")
-    if response.status_code not in (200, 400):
+    if response.status_code not in (200, 400, 401):
         raise ValueError("Unexpected OAuth HTTP status.")
     body = response.json()
     if not isinstance(body, dict):
         raise TypeError("Unexpected OAuth response format.")
     if response.status_code != 200:
         reason = body.get("error")
-        if reason not in KNOWN_ERRORS:
+        if reason not in KNOWN_ERRORS or (
+            response.status_code == 401
+            and reason not in ("invalid_client", "unauthorized_client")
+        ):
             raise ValueError("Spotify denied the OAuth request.")
         return {"error": reason}
     return body
 
 
-def save_grant(payload, *, old_refresh_token=None):
+def save_grant(payload, *, old_refresh_token=None, generation=None):
     """Atomically save a streaming grant without disclosing credentials."""
     access = payload.get("access_token")
     refresh = payload.get("refresh_token") or old_refresh_token
@@ -87,32 +112,28 @@ def save_grant(payload, *, old_refresh_token=None):
         "expires_at": time.time() + lifetime,
         "scope": " ".join(granted),
     }
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=CACHE_PATH.parent,
-        prefix=".bjornify-connect-playback-",
-        delete=False,
-    ) as file:
-        temp_name = file.name
-        try:
-            os.chmod(temp_name, 0o600)
-            json.dump(record, file)
-            file.flush()
-            os.fsync(file.fileno())
-            os.replace(temp_name, CACHE_PATH)
-        finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
+    store = grant_store()
+    if generation is None:
+        generation = store.state()[0]
+    store.commit(
+        generation,
+        lambda: write_private_json(CACHE_PATH, record),
+        authorize=old_refresh_token is None,
+    )
     return record
 
 
 def read_grant():
     """Load only from the dedicated Spotify Connect playback cache."""
-    if not CACHE_PATH.is_file():
-        raise ValueError("No saved Spotify Connect playback grant; run authorize.")
-    with CACHE_PATH.open(encoding="utf-8") as file:
-        payload = json.load(file)
+    if grant_store().state()[1]:
+        raise PlaybackGrantRequired("Connect playback is locally disconnected.")
+    try:
+        with CACHE_PATH.open(encoding="utf-8") as file:
+            payload = json.load(file)
+    except FileNotFoundError:
+        raise PlaybackGrantRequired(
+            "No saved Spotify Connect playback grant."
+        ) from None
     if not isinstance(payload, dict):
         raise TypeError("Invalid experimental playback grant.")
     return payload
@@ -120,23 +141,55 @@ def read_grant():
 
 def valid_grant():
     """Refresh the temporary access token when close to expiration."""
-    data = read_grant()
-    if (
-        isinstance(data.get("expires_at"), (int, float))
-        and data["expires_at"] > time.time() + REFRESH_MARGIN_SECONDS
-    ):
-        return data
-    refreshed = spotify_post(
-        TOKEN_URL,
-        {
-            "client_id": PLAYBACK_CLIENT_ID,
-            "grant_type": "refresh_token",
-            "refresh_token": data["refresh_token"],
-        },
-    )
-    if "error" in refreshed:
-        raise ValueError("Playback OAuth refresh refused: " + refreshed["error"])
-    return save_grant(refreshed, old_refresh_token=data["refresh_token"])
+    store = grant_store()
+    generation = store.state()[0]
+    with store.refresh_lock():
+        store.check(generation)
+        data = read_grant()
+        refresh = data.get("refresh_token")
+        if not isinstance(refresh, str) or not refresh:
+            raise PlaybackGrantRequired("The saved Connect grant needs pairing.")
+        expires_at = data.get("expires_at")
+        if (
+            isinstance(expires_at, (int, float))
+            and expires_at > time.time() + REFRESH_MARGIN_SECONDS
+            and data.get("access_token")
+            and "streaming" in str(data.get("scope", "")).split()
+        ):
+            store.check(generation)
+            return data
+        try:
+            refreshed = spotify_post(
+                TOKEN_URL,
+                {
+                    "client_id": PLAYBACK_CLIENT_ID,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh,
+                },
+            )
+            reason = refreshed.get("error")
+            if reason in ("invalid_grant", "expired_token"):
+                store.commit(generation, lambda: CACHE_PATH.unlink(missing_ok=True))
+                raise PlaybackGrantRequired(
+                    "The Connect refresh grant expired or was revoked."
+                )
+            if reason in ("invalid_client", "unauthorized_client"):
+                raise PlaybackOAuthConfigurationError(
+                    "Spotify rejected the Connect OAuth client."
+                )
+            if reason is not None:
+                raise PlaybackOAuthUnavailable(
+                    "Spotify Connect refresh is temporarily unavailable."
+                )
+            return save_grant(
+                refreshed, old_refresh_token=refresh, generation=generation
+            )
+        except (PlaybackGrantRequired, PlaybackOAuthConfigurationError, GrantChanged):
+            raise
+        except (ValueError, TypeError, OSError, requests.RequestException) as error:
+            raise PlaybackOAuthUnavailable(
+                "Spotify Connect refresh is temporarily unavailable."
+            ) from error
 
 
 def begin_pairing():
@@ -183,7 +236,10 @@ def authorize():
     """Pair desktop playback interactively while reusing the Discord-safe flow."""
     if not sys.stdin.isatty():
         raise ValueError("Run authorize interactively with docker exec -it.")
+    store = grant_store()
+    generation = store.state()[0]
     challenge = begin_pairing()
+    store.check(generation)
     print("Open https://spotify.com/pair and enter this temporary code:")
     print(challenge["user_code"])
     print(
@@ -193,9 +249,14 @@ def authorize():
     deadline = time.monotonic() + challenge["expires_in"]
     while time.monotonic() < deadline:
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
+        store.check(generation)
+        if time.monotonic() >= deadline:
+            break
         result = poll_pairing(challenge["device_code"])
+        if time.monotonic() >= deadline:
+            break
         if "error" not in result:
-            save_grant(result)
+            save_grant(result, generation=generation)
             print("PASS: isolated playback grant saved. No playback commands sent.")
             return
         if result["error"] == "authorization_pending":
@@ -207,22 +268,46 @@ def authorize():
     raise ValueError("Playback pairing expired; start authorize again.")
 
 
-def status():
-    """Print cache status without exposing access or refresh tokens."""
+def grant_status():
+    """Report only local cache readiness without contacting Spotify."""
     try:
         grant = read_grant()
-    except ValueError:
-        print("No saved Spotify Connect playback grant.")
-        return 1
-    valid_scope = "streaming" in grant.get("scope", "").split()
-    not_expired = grant.get("expires_at", 0) > time.time()
-    print(
-        "Playback grant: cached,",
-        "streaming=" + str(valid_scope).lower() + ",",
-        "access_token_current=" + str(not_expired).lower(),
+    except PlaybackGrantRequired:
+        return "No local grant. Pair Spotify Connect playback.", False
+    except (ValueError, TypeError, OSError, KeyError):
+        return "Local grant status unknown.", False
+    if (
+        not isinstance(grant.get("refresh_token"), str)
+        or not grant["refresh_token"]
+        or "streaming" not in str(grant.get("scope", "")).split()
+    ):
+        return (
+            "Local playback grant is incomplete. Pair Spotify Connect playback.",
+            False,
+        )
+    expires_at = grant.get("expires_at")
+    access_current = (
+        bool(grant.get("access_token"))
+        and isinstance(expires_at, (int, float))
+        and expires_at > time.time() + REFRESH_MARGIN_SECONDS
     )
-    print("READ ONLY: production Björnify OAuth cache is separate.")
-    return 0
+    readiness = (
+        "access token current by local clock"
+        if access_current
+        else "access token needs refresh"
+    )
+    return f"Local playback grant saved ({readiness}).", True
+
+
+def status():
+    """Print cache and queue-switch state without exposing tokens."""
+    message, ready = grant_status()
+    print(message)
+    print(
+        "Queue fallback: " + ("enabled." if connect_fallback_enabled() else "disabled.")
+    )
+    print("Status reflects local files only.")
+    return 0 if ready else 1
 
 
 def pipe_token():
@@ -292,6 +377,14 @@ def main(argv=None):
     os.umask(0o077)
     try:
         return operation() or 0
+    except (
+        PlaybackGrantRequired,
+        PlaybackOAuthConfigurationError,
+        PlaybackOAuthUnavailable,
+        GrantChanged,
+    ) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
     except (
         ValueError,
         KeyError,

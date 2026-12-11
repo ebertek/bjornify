@@ -15,7 +15,7 @@ Björnify is a Discord music bot that searches Spotify, queues tracks, and contr
 
 ## Setup
 
-Create a [Discord application](https://discord.com/developers/applications) and a [Spotify app](https://developer.spotify.com/dashboard). Enable the Discord bot's Message Content intent. Spotify Development Mode requires an authorized Premium account.
+Create a [Discord application](https://discord.com/developers/applications) and a [Spotify app](https://developer.spotify.com/dashboard). Enable the Discord bot's Message Content intent. Spotify Personal apps require an eligible Premium account.
 
 Create a `.env` file:
 
@@ -54,15 +54,21 @@ Only the Discord application owner can use these commands:
 | --------------------------- | ------------------------------------------------------------------------- |
 | `/spotify connect`          | Authorize the Spotify Web API using the HTTPS callback                    |
 | `/spotify connect-playback` | Pair Spotify Connect through [spotify.com/pair](https://spotify.com/pair) |
-| `/spotify status`           | Check both connections                                                    |
+| `/spotify status`           | Check local grant and Sonos queue fallback status                         |
+| `/spotify disconnect`       | Forget the Web API grant, Connect playback grant, or both                 |
 
-Follow the private instructions in Discord. The Web API and Connect playback use separate credentials.
+Follow the private instructions in Discord. The Web API and Connect playback use
+separate credentials. Use the same `web`, `playback`, or `both` selection in
+Discord or the CLI. Local disconnect stops Björnify from using the selected
+credentials. To revoke access at Spotify, use [Manage apps](https://www.spotify.com/account/apps/)
+and select **Remove Access** for the relevant app if listed.
 
 Server administrators use the unified `bjornify` CLI:
 
 ```bash
 docker exec bjornify bjornify --help
 docker exec bjornify bjornify spotify diagnostics
+docker exec bjornify bjornify spotify disconnect both
 docker exec bjornify bjornify connect status
 docker exec bjornify bjornify sonos devices
 docker exec -it bjornify bjornify spotify authorize
@@ -81,7 +87,7 @@ The Web API CLI flow can use `http://127.0.0.1:3000` as its registered redirect 
 Optional environment variables:
 
 - `DEFAULT_DEVICE`: Preferred Spotify device when playback is inactive.
-- `BJORNIFY_CONNECT_ENABLED=false`: Disable the restricted-Sonos queue fallback.
+- `BJORNIFY_CONNECT_ENABLED=false`: Disable only the restricted-Sonos queue fallback. Pairing, refresh and diagnostics remain available.
 - `SPOTIFY_AUTH_CALLBACK_PORT`: Internal callback server port (default `8765`).
 - `LOG_LEVEL`, `LIB_LOG_LEVEL`: Logging verbosity (default `INFO` and `ERROR`).
 - `LOG_OUTPUT`, `LOG_FORMAT`: Logging destinations and format.

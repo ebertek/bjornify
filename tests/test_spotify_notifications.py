@@ -81,6 +81,19 @@ class SpotifyNotificationTests(unittest.TestCase):
         asyncio.run(again.send_alert())
         self.owner.send.assert_not_awaited()
 
+    def test_local_disconnect_suppresses_monitor_and_scheduled_alert(self):
+        """Deliberately forgetting a grant stops refresh and reauthorization DMs."""
+        self.notice.is_disconnected = lambda: True
+
+        async def run():
+            await self.notice.check_authorization()
+            await self.notice.send_alert()
+
+        asyncio.run(run())
+        self.auth.cache_handler.get_cached_token.assert_not_called()
+        self.owner.send.assert_not_awaited()
+        self.assertFalse(self.marker.exists())
+
     def test_invalid_refresh_grant_triggers_alert(self):
         """Spotify's expired-grant signal triggers an owner notification."""
         self.auth.refresh_access_token.side_effect = SpotifyAuthorizationRequired(

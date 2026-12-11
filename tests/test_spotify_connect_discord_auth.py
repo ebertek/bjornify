@@ -3,7 +3,9 @@
 # pylint: disable=protected-access
 
 import importlib
+import shutil
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -11,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bjornify"))
 pairing = importlib.import_module("spotify_connect_discord_auth")
+oauth_helper = importlib.import_module("connect_playback_auth")
+GrantStore = importlib.import_module("spotify_grant_store").GrantStore
 
 
 class DiscordPlaybackPairingTests(unittest.IsolatedAsyncioTestCase):
@@ -35,7 +39,12 @@ class DiscordPlaybackPairingTests(unittest.IsolatedAsyncioTestCase):
                 "scope": "streaming",
             }
         )
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        self.store = GrantStore(Path(directory) / "connect.cache")
+        self.oauth.grant_store = lambda: self.store
         self.oauth.save_grant = MagicMock()
+        self.oauth.grant_status = oauth_helper.grant_status
         self.oauth.read_grant = MagicMock(
             return_value={"refresh_token": "secret", "scope": "streaming"}
         )
@@ -117,12 +126,35 @@ class DiscordPlaybackPairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(notify.await_args.args[0])
         self.assertNotIn("secret-device-code", notify.await_args.args[1])
 
+    async def test_disconnect_during_poll_prevents_save(self):
+        """The poll result carries the generation that started pairing."""
+
+        def disconnect_while_polling(_code):
+            self.store.forget()
+            return self.oauth.poll_pairing.return_value
+
+        def guarded_save(_reply, *, generation):
+            self.store.check(generation)
+
+        self.oauth.poll_pairing.side_effect = disconnect_while_polling
+        self.oauth.save_grant.side_effect = guarded_save
+        notify = AsyncMock()
+        with patch.object(pairing.asyncio, "sleep", new_callable=AsyncMock):
+            await self.service.begin(notify)
+            await self.service._task
+        self.assertFalse(notify.await_args.args[0])
+        self.assertIn("cancelled locally", notify.await_args.args[1])
+        self.assertFalse(self.store.path.exists())
+
     def test_status_never_refreshes_or_discloses_grants(self):
         """Status reads cache metadata only."""
-        self.assertIn("Connected", pairing.playback_grant_status())
-        self.oauth.read_grant.assert_called_once()
-        self.oauth.read_grant.side_effect = ValueError("secret-error")
-        self.assertIn("Not connected", pairing.playback_grant_status())
+        with patch.object(oauth_helper, "read_grant", self.oauth.read_grant):
+            self.assertIn("Local playback grant saved", pairing.playback_grant_status())
+            self.oauth.read_grant.assert_called_once()
+            self.oauth.read_grant.side_effect = ValueError("secret-error")
+            self.assertEqual(
+                "Local grant status unknown.", pairing.playback_grant_status()
+            )
 
 
 if __name__ == "__main__":

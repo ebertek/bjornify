@@ -53,6 +53,19 @@ class SpotifyAuthorizations:
             )
         return manager.get_authorize_url()
 
+    def discard_stale(self, generation):
+        """Remove invalid or expired state and replace pending private login links."""
+        now = time.monotonic()
+        with self._lock:
+            stale = [
+                self._pending.pop(state)
+                for state, pending in list(self._pending.items())
+                if pending.manager.authorization_generation != generation
+                or pending.expires_at <= now
+            ]
+        for pending in stale:
+            self._notify(pending, success=False)
+
     def finish(self, state, code=None, *, owner_id=None, error=None):
         """Validate state, ownership and lifetime, then exchange the code once."""
         if not state:

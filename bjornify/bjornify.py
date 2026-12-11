@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from enum import Enum
 from threading import Lock
 
+import connect_playback_auth
 import discord
 import soco
 import spotipy
@@ -22,12 +23,16 @@ from bot_logging import (
     filter_routine_discord_info,
     suppress_unused_discord_voice_notices,
 )
+from connect_playback_auth import connect_fallback_enabled
 from discord import app_commands
 from discord.ext import commands
 from spotify_auth import (
     SpotifyAuthorizationRequired,
+    locally_disconnected,
     make_auth_manager,
     make_spotify_client,
+    web_grant_status,
+    web_grant_store,
 )
 from spotify_connect_discord_auth import (
     DiscordPlaybackPairings,
@@ -40,6 +45,7 @@ from spotify_connect_queue import (
     queue_restricted_sonos,
 )
 from spotify_devices import select_fallback_device
+from spotify_disconnect import DISCONNECT_NOTE, GRANT_CHOICES, disconnect_grants
 from spotify_discord_auth import SpotifyAuthorizations, start_spotify_callback
 from spotify_errors import is_sonos_device_restriction, spotify_forbidden_message
 from spotify_notifications import SpotifyAuthNotifier
@@ -183,6 +189,8 @@ def remember_playback(playback):
         "seen_at": time.monotonic(),
     }
     with _LAST_PLAYBACK_LOCK:
+        if locally_disconnected():
+            return
         _LAST_PLAYBACK = hint
     _LOGGER.debug(
         "Playback hint updated: name=%s type=%s restricted=%s state=%s",
@@ -264,11 +272,13 @@ class BjornifyBot(commands.Bot):  # pylint: disable=too-few-public-methods
         super().__init__(*args, **kwargs)
         self.spotify_callback_server = None
         self.spotify_monitor_task = None
+        self.spotify_local_state_task = None
 
     async def setup_hook(self):
         """Start the Spotify callback and sync slash commands to the guild."""
         self.spotify_callback_server = start_spotify_callback(spotify_authorizations)
         self.spotify_monitor_task = spotify_notifier.start()
+        self.spotify_local_state_task = asyncio.create_task(monitor_local_grants())
         guild_id_str = os.getenv("GUILD_ID")
         if guild_id_str:
             try:
@@ -296,7 +306,40 @@ bot = BjornifyBot(
     description="Björnify adds requested tracks to Björngrottan's Spotify playback queue",
     intents=intents,
 )
-spotify_notifier = SpotifyAuthNotifier(bot, auth_manager, channel_id=CHANNEL_ID)
+spotify_notifier = SpotifyAuthNotifier(
+    bot, auth_manager, channel_id=CHANNEL_ID, is_disconnected=locally_disconnected
+)
+
+
+def clear_playback_hint():
+    """Remove local playback metadata after a Web API grant changes."""
+    global _LAST_PLAYBACK  # pylint: disable=global-statement
+    with _LAST_PLAYBACK_LOCK:
+        _LAST_PLAYBACK = None
+
+
+async def monitor_local_grants():
+    """Apply CLI and Discord disconnects to the bot's pending private UI."""
+    web_store = web_grant_store()
+    playback_store = connect_playback_auth.grant_store()
+    web_generation = None
+    while not bot.is_closed():
+        try:
+            current_web, _ = web_store.state()
+            current_playback, playback_disconnected = playback_store.state()
+            spotify_authorizations.discard_stale(current_web)
+            if playback_disconnected:
+                spotify_playback_pairings.discard_stale(current_playback)
+            if current_web != web_generation:
+                if web_generation is not None:
+                    spotify_notifier.clear_alert()
+                clear_playback_hint()
+                web_generation = current_web
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            _LOGGER.debug(
+                "Could not read local Spotify grant state (%s)", type(error).__name__
+            )
+        await asyncio.sleep(1)
 
 
 spotify_group = app_commands.Group(
@@ -436,19 +479,46 @@ async def spotify_status(interaction):
         )
         return
 
-    cached = auth_manager.cache_handler.get_cached_token()
-    status = (
-        "Spotify authorization is saved. Try a playback command to verify it."
-        if cached and cached.get("refresh_token")
-        else "Spotify is not connected. Run /spotify connect."
+    status, playback = await asyncio.gather(
+        asyncio.to_thread(web_grant_status), asyncio.to_thread(playback_grant_status)
     )
-    playback = playback_grant_status()
     if spotify_playback_pairings.pending:
-        playback = "Pairing pending. Approve the code from /spotify connect-playback."
+        playback += " Pairing pending."
+    enabled = "enabled" if connect_fallback_enabled() else "disabled"
     await interaction.response.send_message(
-        f"**Spotify Web API:** {status}\n**Spotify Connect playback:** {playback}",
+        f"**Spotify Web API:** {status}\n"
+        f"**Spotify Connect playback:** {playback}\n"
+        f"**Sonos queue fallback:** {enabled}\n"
+        "Status reflects local files only.",
         ephemeral=True,
     )
+
+
+@spotify_group.command(
+    name="disconnect", description="Forget local Spotify credentials (owner only)"
+)
+@app_commands.choices(
+    grant=[app_commands.Choice(name=value, value=value) for value in GRANT_CHOICES]
+)
+async def spotify_disconnect(interaction, grant: app_commands.Choice[str]):
+    """Forget the selected grant and invalidate previously started OAuth work."""
+    if not await bot.is_owner(interaction.user):
+        await interaction.response.send_message(
+            "Only the bot owner can disconnect Spotify.", ephemeral=True
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await asyncio.to_thread(disconnect_grants, grant.value)
+    except (OSError, ValueError, TypeError, KeyError):
+        await interaction.followup.send(
+            "Local Spotify disconnect could not complete. Check cache permissions and retry.",
+            ephemeral=True,
+        )
+        return
+    if grant.value in ("web", "both"):
+        clear_playback_hint()
+    await interaction.followup.send(DISCONNECT_NOTE, ephemeral=True)
 
 
 bot.tree.add_command(spotify_group)
@@ -494,13 +564,15 @@ def spotify_request(method, *args, **kwargs):
 def spotify_error_message(error):  # pylint: disable=too-many-return-statements
     """Return a safe, actionable message without leaking tokens or API URLs."""
     if isinstance(error, SpotifyAuthorizationRequired):
-        _LOGGER.warning("Spotify authorization required; notifying the bot owner")
         spotify_notifier.schedule_alert()
         return "Spotify needs to be reconnected by the bot owner."
 
     if isinstance(error, SpotifyOauthError):
-        _LOGGER.warning("Spotify OAuth failure: %s", error.error or "unknown")
-        return "Spotify authorization failed. Ask the bot owner to reconnect Spotify."
+        if error.error == "invalid_client":
+            _LOGGER.warning("Spotify rejected the Web API OAuth client configuration")
+            return "Spotify rejected the OAuth client configuration. Ask the bot owner to check it."
+        _LOGGER.warning("Spotify Web API OAuth request failed")
+        return "Spotify authorization is temporarily unavailable. Try again later."
 
     if isinstance(error, spotipy.exceptions.SpotifyException):
         _LOGGER.warning(
@@ -1489,11 +1561,11 @@ async def main():
 async def shutdown():
     """Handle graceful shutdown of the bot."""
     _LOGGER.info("Received stop signal. Shutting down gracefully...")
-    monitor = getattr(bot, "spotify_monitor_task", None)
-    if monitor is not None:
-        monitor.cancel()
-        with suppress(asyncio.CancelledError):
-            await monitor
+    for task in (bot.spotify_monitor_task, bot.spotify_local_state_task):
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
     await bot.close()
     server = getattr(bot, "spotify_callback_server", None)
     if server is not None:
