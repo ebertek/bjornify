@@ -116,6 +116,7 @@ fn mode(args: &[String]) -> (String, Mode) {
 struct ConnectTokens {
     playback: String,
     web_api: Option<String>,
+    web_preflight_fd: Option<u32>,
 }
 
 fn parse_tokens(raw: &str, mode: &Mode) -> Result<ConnectTokens, &'static str> {
@@ -140,9 +141,20 @@ fn parse_tokens(raw: &str, mode: &Mode) -> Result<ConnectTokens, &'static str> {
             if playback == web_api {
                 return Err("Playback and Web API grants must be distinct");
             }
+            let web_preflight_fd = data
+                .get("web_preflight_fd")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|fd| u32::try_from(fd).ok())
+                        .filter(|fd| *fd >= 3)
+                        .ok_or("Invalid Web API preflight permit")
+                })
+                .transpose()?;
             Ok(ConnectTokens {
                 playback: playback.to_owned(),
                 web_api: Some(web_api.to_owned()),
+                web_preflight_fd,
             })
         }
         _ => {
@@ -152,6 +164,7 @@ fn parse_tokens(raw: &str, mode: &Mode) -> Result<ConnectTokens, &'static str> {
             Ok(ConnectTokens {
                 playback: raw.to_owned(),
                 web_api: None,
+                web_preflight_fd: None,
             })
         }
     }
@@ -176,6 +189,17 @@ fn parse_target(value: &Value) -> Option<Target> {
         restricted: device.get("is_restricted")?.as_bool()?,
         active: device.get("is_active")?.as_bool()?,
     })
+}
+
+fn web_preflight_allowed(descriptor: Option<u32>) -> bool {
+    let Some(fd) = descriptor else {
+        return true; // Standalone diagnostics and administrator invocation.
+    };
+    let mut permit = [0];
+    std::fs::File::open(format!("/proc/self/fd/{fd}"))
+        .and_then(|mut file| file.read_exact(&mut permit))
+        .is_ok()
+        && permit == *b"0"
 }
 
 enum PlaybackLookupError {
@@ -577,6 +601,12 @@ async fn main() {
                 }
             };
             let web_api_token = tokens.web_api.as_deref().expect("Dual grant required");
+            // Björnify can close the permit if a concurrent Web API call returns
+            // 429 while this process is verifying the receiver or logging in.
+            if !web_preflight_allowed(tokens.web_preflight_fd) {
+                println!("WEB_API_COOLDOWN");
+                std::process::exit(1);
+            }
             let playback = match get_playback(web_api_token).await {
                 Ok(Some(value)) => value,
                 Err(PlaybackLookupError::RateLimited { quota, delay }) => {

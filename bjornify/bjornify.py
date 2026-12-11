@@ -920,7 +920,8 @@ def player_add_track(
                     queue_restricted_sonos(uri, playback_results, auth_manager)
                 except ConnectQueueUncertain:
                     return QueueResult(
-                        "Spotify Connect queue outcome is unknown. Check the Spotify queue before retrying.",
+                        "Spotify Connect queue outcome is unknown. "
+                        "Check the Spotify queue before retrying.",
                         QueueOutcome.UNKNOWN,
                     )
                 except ConnectQueueError as queue_error:
@@ -1215,8 +1216,8 @@ def get_now_playing_embed():  # pylint: disable=too-many-locals, too-many-statem
 
 AUTOCOMPLETE_DEBOUNCE = 0.15
 AUTOCOMPLETE_BUDGET = 1.5
-_autocomplete_latest = {}
-_autocomplete_search = None
+_AUTOCOMPLETE_LATEST: dict[int, object] = {}
+_AUTOCOMPLETE_SEARCH: tuple[str, asyncio.Task] | None = None
 
 
 async def _search_track_choices(current):
@@ -1246,48 +1247,50 @@ async def _search_track_choices(current):
 
 async def autocomplete_tracks(interaction: discord.Interaction, current: str):
     """Debounce stale input and share at most one running Spotify search."""
-    global _autocomplete_search  # pylint: disable=global-statement
+    global _AUTOCOMPLETE_SEARCH  # pylint: disable=global-statement
     requester = interaction.user.id
     request = object()
-    _autocomplete_latest[requester] = request
+    _AUTOCOMPLETE_LATEST[requester] = request
     current = current.strip()
     try:
         if not current:
             return []
         async with asyncio.timeout(AUTOCOMPLETE_BUDGET):
             await asyncio.sleep(AUTOCOMPLETE_DEBOUNCE)
-            if _autocomplete_latest.get(requester) is not request:
+            if _AUTOCOMPLETE_LATEST.get(requester) is not request:
                 return []
-            active = _autocomplete_search
+            active = _AUTOCOMPLETE_SEARCH
             if active is not None:
                 query, search = active
                 if query != current:
                     return []
             else:
                 search = asyncio.create_task(_search_track_choices(current))
-                _autocomplete_search = current, search
+                _AUTOCOMPLETE_SEARCH = current, search
 
                 def forget(completed):
                     """Release the worker slot when the thread actually finishes."""
-                    global _autocomplete_search  # pylint: disable=global-statement
-                    _autocomplete_search = None
+                    global _AUTOCOMPLETE_SEARCH  # pylint: disable=global-statement
+                    _AUTOCOMPLETE_SEARCH = None
                     if not completed.cancelled() and completed.exception() is not None:
                         _LOGGER.warning("Spotify autocomplete search failed")
 
                 search.add_done_callback(forget)
             choices = await asyncio.shield(search)
-            return choices if _autocomplete_latest.get(requester) is request else []
+            return choices if _AUTOCOMPLETE_LATEST.get(requester) is request else []
     except (TimeoutError, KeyError, TypeError, IndexError):
         return []
     finally:
-        if _autocomplete_latest.get(requester) is request:
-            _autocomplete_latest.pop(requester, None)
+        if _AUTOCOMPLETE_LATEST.get(requester) is request:
+            _AUTOCOMPLETE_LATEST.pop(requester, None)
 
 
 @bot.tree.command(name="add", description="Add a song to the Spotify queue")
 @app_commands.describe(query="Search for a song")
 @app_commands.autocomplete(query=autocomplete_tracks)
-async def add_slash(interaction: discord.Interaction, query: str):
+async def add_slash(
+    interaction: discord.Interaction, query: str
+):  # pylint: disable=too-many-statements
     """Slash command to queue a Spotify track by URI or search string.
 
     If the input is a Spotify URI, it will be queued directly.
@@ -1351,6 +1354,7 @@ async def add_slash(interaction: discord.Interaction, query: str):
                 )
                 self.parent_view = parent_view
                 self.submitting = False
+                self.disabled = False
 
             async def callback(self, interaction_dropdown: discord.Interaction):
                 """Only the requester can select and queue a track."""

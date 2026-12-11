@@ -1,7 +1,10 @@
 """Process-local Spotify Web API cooldown shared by commands and preflights."""
 
 import math
+import os
+import tempfile
 import time
+from contextlib import contextmanager
 from threading import Lock
 
 from spotipy.exceptions import SpotifyException
@@ -23,7 +26,7 @@ def retry_after_seconds(headers):
     return None
 
 
-class SpotifyCooldownActive(SpotifyException):
+class SpotifyCooldownActive(SpotifyException):  # pylint: disable=too-few-public-methods
     """A local rejection, with no request dispatched."""
 
 
@@ -33,6 +36,7 @@ class SpotifyCooldown:
     def __init__(self):
         self._lock = Lock()
         self._until = {}
+        self._native_preflights = set()
 
     def record(self, error):
         """Apply a received 429 before returning it to a caller."""
@@ -43,21 +47,41 @@ class SpotifyCooldown:
                 self._until[reason] = max(
                     self._until.get(reason, 0), time.monotonic() + delay
                 )
+                for descriptor in self._native_preflights:
+                    os.pwrite(descriptor, b"1", 0)
 
     def check(self):
         """Reject new work immediately. Only requests already in flight can finish."""
         with self._lock:
-            now = time.monotonic()
-            for reason in (QUOTA_EXCEEDED, None):
-                remaining = self._until.get(reason, 0) - now
-                if remaining > 0:
-                    raise SpotifyCooldownActive(
-                        429,
-                        -1,
-                        "Spotify API cooldown active",
-                        reason=reason,
-                        headers={"Retry-After": str(math.ceil(remaining))},
-                    )
+            self._check()
+
+    def _check(self):
+        now = time.monotonic()
+        for reason in (QUOTA_EXCEEDED, None):
+            remaining = self._until.get(reason, 0) - now
+            if remaining > 0:
+                raise SpotifyCooldownActive(
+                    429,
+                    -1,
+                    "Spotify API cooldown active",
+                    reason=reason,
+                    headers={"Retry-After": str(math.ceil(remaining))},
+                )
+
+    @contextmanager
+    def native_preflight(self):
+        """Pass the child a one-byte permit that a concurrent 429 can cancel."""
+        with tempfile.TemporaryFile() as marker:
+            descriptor = marker.fileno()
+            os.pwrite(descriptor, b"0", 0)
+            with self._lock:
+                self._check()
+                self._native_preflights.add(descriptor)
+            try:
+                yield descriptor
+            finally:
+                with self._lock:
+                    self._native_preflights.remove(descriptor)
 
 
 web_api_cooldown = SpotifyCooldown()

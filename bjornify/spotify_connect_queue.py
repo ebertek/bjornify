@@ -136,6 +136,34 @@ def personal_access_token(auth_manager):
     return token
 
 
+def _check_preflight_status(completed):
+    """Read only the native child's fixed Web API 429 status line."""
+    if completed.returncode == 1 and completed.stdout.strip() == "WEB_API_COOLDOWN":
+        web_api_cooldown.check()
+        raise ConnectQueueError(
+            "Spotify entered a cooldown before the Connect preflight. Try again."
+        )
+    if completed.returncode == 1:
+        limited = re.fullmatch(
+            r"WEB_API_429 (quota|rate) ([0-9]{1,12}|unknown)\n?", completed.stdout
+        )
+        if limited:
+            kind, delay = limited.groups()
+            refusal = SpotifyException(
+                429,
+                -1,
+                "Spotify Connect Web API preflight was refused",
+                reason=QUOTA_EXCEEDED if kind == "quota" else None,
+                headers={"Retry-After": delay},
+            )
+            web_api_cooldown.record(refusal)
+            raise refusal
+    if completed.returncode == 1 and any(
+        line.startswith("REFUSED:") for line in (completed.stderr or "").splitlines()
+    ):
+        raise ConnectQueueError("Spotify Connect could not verify the active session.")
+
+
 def queue_restricted_sonos(
     uri, playback, auth_manager
 ):  # pylint: disable=too-many-locals
@@ -193,9 +221,6 @@ def queue_restricted_sonos(
     if web_token == playback_token:
         raise ConnectQueueError("Spotify Connect and Web API grants must be separate.")
 
-    envelope = json.dumps(
-        {"playback_token": playback_token, "web_api_token": web_token}
-    )
     command = [
         CONNECT_BINARY,
         playback_auth.PLAYBACK_CLIENT_ID,
@@ -206,40 +231,30 @@ def queue_restricted_sonos(
         uri,
         "--confirm-write",
     ]
-    web_api_cooldown.check()
     try:
-        completed = subprocess.run(
-            command,
-            input=envelope,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=CONNECT_TIMEOUT_SECONDS,
-        )
+        with web_api_cooldown.native_preflight() as descriptor:
+            envelope = json.dumps(
+                {
+                    "playback_token": playback_token,
+                    "web_api_token": web_token,
+                    "web_preflight_fd": descriptor,
+                }
+            )
+            completed = subprocess.run(
+                command,
+                input=envelope,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=CONNECT_TIMEOUT_SECONDS,
+                pass_fds=(descriptor,),
+            )
     except OSError as error:
         raise ConnectQueueError("Spotify Connect could not start.") from error
     except subprocess.TimeoutExpired as error:
         raise ConnectQueueUncertain("Spotify Connect timed out.") from error
 
-    if completed.returncode == 1:
-        limited = re.fullmatch(
-            r"WEB_API_429 (quota|rate) ([0-9]{1,12}|unknown)\n?", completed.stdout
-        )
-        if limited:
-            kind, delay = limited.groups()
-            error = SpotifyException(
-                429,
-                -1,
-                "Spotify Connect Web API preflight was refused",
-                reason=QUOTA_EXCEEDED if kind == "quota" else None,
-                headers={"Retry-After": delay},
-            )
-            web_api_cooldown.record(error)
-            raise error
-    if completed.returncode == 1 and any(
-        line.startswith("REFUSED:") for line in (completed.stderr or "").splitlines()
-    ):
-        raise ConnectQueueError("Spotify Connect could not verify the active session.")
+    _check_preflight_status(completed)
     if completed.returncode != 0 or not completed.stdout.startswith(
         "SENT: one Connect-state queue command"
     ):

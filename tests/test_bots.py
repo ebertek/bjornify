@@ -243,7 +243,8 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             ).message
         self.assertEqual(
             result,
-            "Spotify Connect acknowledged the request for Slowdive - Souvlaki Space Station. Check the Spotify queue to verify delivery.",
+            "Spotify Connect acknowledged the request for Slowdive - Souvlaki Space Station. "
+            "Check the Spotify queue to verify delivery.",
         )
         connect.assert_called_once_with(
             "spotify:track:requested", playback, self.bjornify.auth_manager
@@ -523,7 +524,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             ]
         }
 
-        self.bjornify.player_add_track("spotify:track:123").message
+        self.bjornify.player_add_track("spotify:track:123")
 
         self.spotify.start_playback.assert_called_once_with(
             device_id="echo", uris=["spotify:track:123"]
@@ -789,7 +790,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             requested = Event()
             release = Event()
 
-            def search(*args, **kwargs):
+            def search(**_kwargs):
                 requested.set()
                 if not release.wait(5):
                     raise TimeoutError

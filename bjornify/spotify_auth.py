@@ -115,7 +115,7 @@ def make_auth_manager(state=None):
     )
 
 
-class SpotifyWebAdapter(HTTPAdapter):
+class SpotifyWebAdapter(HTTPAdapter):  # pylint: disable=too-few-public-methods
     """Check again at dispatch, after Spotipy has resolved its access token."""
 
     def send(self, request, **kwargs):
