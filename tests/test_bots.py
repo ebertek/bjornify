@@ -842,6 +842,14 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             "tracks": {"items": [{"uri": uri, "name": "Song"}]}
         }
         self.spotify.current_playback.return_value = {"is_playing": True}
+        started, release = Event(), Event()
+
+        def queue(_uri):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError
+
+        self.spotify.add_to_queue.side_effect = queue
         prompt = MagicMock(
             spec=self.bjornify.discord.WebhookMessage, delete=AsyncMock()
         )
@@ -851,6 +859,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         interaction.followup.send = AsyncMock(return_value=prompt)
         selected = MagicMock(user=interaction.user, message=ordinary)
         selected.response.defer = AsyncMock()
+        selected.response.send_message = AsyncMock()
         selected.followup.send = AsyncMock(return_value=MagicMock(delete=AsyncMock()))
 
         async def scenario():
@@ -858,7 +867,15 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             view = interaction.followup.send.await_args.kwargs["view"]
             dropdown = view.children[0]
             with patch.object(type(dropdown), "values", [uri]):
-                await dropdown.callback(selected)
+                pending = asyncio.create_task(dropdown.callback(selected))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                    await dropdown.callback(selected)
+                    selected.response.send_message.assert_awaited_once()
+                    prompt.delete.assert_not_awaited()
+                finally:
+                    release.set()
+                await pending
             self.assertTrue(view.is_finished())
             self.assertIsNone(view.message)
             prompt.delete.assert_awaited_once_with(delay=10)
@@ -866,6 +883,31 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             self.spotify.add_to_queue.assert_called_once_with(uri)
 
         asyncio.run(scenario())
+
+    def test_disconnect_during_dropdown_delivery_removes_the_saved_prompt(self):
+        """A search prompt already being sent is removed when its grant changes."""
+        uri = "spotify:track:" + "A" * 22
+        self.spotify.search.return_value = {
+            "tracks": {"items": [{"uri": uri, "name": "Song"}]}
+        }
+        interaction = MagicMock()
+        interaction.response.defer = AsyncMock()
+        prompt = MagicMock(spec=self.bjornify.discord.WebhookMessage)
+        with tempfile.TemporaryDirectory() as directory:
+            store = GrantStore(Path(directory) / "web.cache")
+
+            async def send(*_args, **_kwargs):
+                store.forget()
+                return prompt
+
+            interaction.followup.send = AsyncMock(side_effect=send)
+            with patch.object(self.bjornify, "web_grant_store", return_value=store):
+                asyncio.run(self.bjornify.add_slash.callback(interaction, query="Song"))
+        view = interaction.followup.send.await_args.kwargs["view"]
+        self.assertTrue(view.is_finished())
+        self.assertIsNone(view.message)
+        prompt.delete.assert_awaited_once_with(delay=None)
+        self.spotify.add_to_queue.assert_not_called()
 
     def test_add_command_sends_queue_result(self):
         """The Discord text command sends the queue helper's response."""

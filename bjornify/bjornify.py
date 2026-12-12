@@ -1481,6 +1481,10 @@ async def add_slash(
             ephemeral=True,
             wait=True,
         )
+        try:
+            _check_web_search_generation(generation)
+        except GrantChanged:
+            await view.remove_prompt()
 
     except (
         spotipy.exceptions.SpotifyException,
