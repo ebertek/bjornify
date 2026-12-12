@@ -1311,6 +1311,28 @@ async def autocomplete_tracks(interaction: discord.Interaction, current: str):
             _AUTOCOMPLETE_LATEST.pop(requester, None)
 
 
+class TrackSelectionView(discord.ui.View):
+    """Own and clean up the private search prompt."""
+
+    message: discord.WebhookMessage | None
+
+    def __init__(self):
+        super().__init__(timeout=60)
+        self.message = None
+
+    async def remove_prompt(self, *, delay=None):
+        """Delete the ephemeral followup through its webhook."""
+        self.stop()
+        message, self.message = self.message, None
+        if message is not None:
+            with suppress(discord.HTTPException):
+                await message.delete(delay=delay)
+
+    async def on_timeout(self):
+        """Remove the private temporary list after the selection expires."""
+        await self.remove_prompt()
+
+
 @bot.tree.command(name="add", description="Add a song to the Spotify queue")
 @app_commands.describe(query="Search for a song")
 @app_commands.autocomplete(query=autocomplete_tracks)
@@ -1379,7 +1401,7 @@ async def add_slash(
         ):  # pylint: disable=too-few-public-methods
             """Dropdown UI component for letting the user select from search results."""
 
-            def __init__(self, parent_view: "FallbackDropdownView"):
+            def __init__(self, parent_view: TrackSelectionView):
                 options = [
                     discord.SelectOption(
                         label=truncate(item_label(track)),
@@ -1394,8 +1416,8 @@ async def add_slash(
                     options=options,
                 )
                 self.parent_view = parent_view
-                self.submitting: bool = False
-                self.disabled: bool = False
+                self.submitting = False
+                self.disabled = False
 
             async def callback(self, interaction_dropdown: discord.Interaction):
                 """Only the requester can select and queue a track."""
@@ -1449,30 +1471,7 @@ async def add_slash(
                 finally:
                     self.submitting = False
 
-        class FallbackDropdownView(
-            discord.ui.View
-        ):  # pylint: disable=too-few-public-methods
-            """Encapsulates the fallback dropdown in a Discord UI view."""
-
-            message: discord.WebhookMessage | None
-
-            def __init__(self):
-                super().__init__(timeout=60)
-                self.message = None
-
-            async def remove_prompt(self, *, delay=None):
-                """Delete the ephemeral followup through its webhook."""
-                self.stop()
-                message, self.message = self.message, None
-                if message is not None:
-                    with suppress(discord.HTTPException):
-                        await message.delete(delay=delay)
-
-            async def on_timeout(self):
-                """Remove the private temporary list after the selection expires."""
-                await self.remove_prompt()
-
-        view = FallbackDropdownView()
+        view = TrackSelectionView()
         view.add_item(FallbackDropdown(parent_view=view))
         view.message = await interaction.followup.send(
             "Select a track:",
