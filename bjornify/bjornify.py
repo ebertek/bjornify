@@ -1394,8 +1394,8 @@ async def add_slash(
                     options=options,
                 )
                 self.parent_view = parent_view
-                self.submitting = False
-                self.disabled = False
+                self.submitting: bool = False
+                self.disabled: bool = False
 
             async def callback(self, interaction_dropdown: discord.Interaction):
                 """Only the requester can select and queue a track."""
