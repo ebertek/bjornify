@@ -811,7 +811,7 @@ def _queue_via_connect(uri, playback, track_label):
     except (ConnectQueueError, SpotifyAuthorizationRequired, SpotifyOauthError):
         raise
     # pylint: disable-next=broad-exception-caught
-    except Exception as failure:  # noqa: BLE001
+    except Exception as failure:
         if (
             isinstance(failure, spotipy.exceptions.SpotifyException)
             and failure.http_status == 429
