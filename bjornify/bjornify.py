@@ -307,7 +307,7 @@ bot = BjornifyBot(
     intents=intents,
 )
 spotify_notifier = SpotifyAuthNotifier(
-    bot, auth_manager, channel_id=CHANNEL_ID, is_disconnected=locally_disconnected
+    bot, auth_manager, channel_id=CHANNEL_ID, grant_store=web_grant_store()
 )
 
 
