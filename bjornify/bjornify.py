@@ -814,7 +814,7 @@ def _queue_via_connect(uri, playback, track_label):
     except Exception as failure:
         if (
             isinstance(failure, spotipy.exceptions.SpotifyException)
-            and failure.http_status == 429
+            and getattr(failure, "http_status", None) == 429
         ):
             # Only the public Web API preflight raises a 429 through this boundary.
             raise
