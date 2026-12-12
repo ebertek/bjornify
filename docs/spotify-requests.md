@@ -29,7 +29,6 @@ stop at the public API. The private command is attempted once. An acknowledgment
 delivery unverified, and a timeout or unconfirmed write leaves the outcome unknown. Check the
 Spotify queue before repeating either request.
 
-
 ## Restricted Sonos rollout check
 
 Before deploying this classifier, verify the denial returned by Spotify for the intended restricted
