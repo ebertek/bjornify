@@ -12,6 +12,7 @@ import importlib.util
 import logging
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from threading import Event
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Docker runs the scripts from /app; make that import layout available to tests.
 sys.path.insert(0, str(ROOT / "bjornify"))
 SpotifyCooldown = importlib.import_module("spotify_requests").SpotifyCooldown
+GrantStore = importlib.import_module("spotify_grant_store").GrantStore
 API_ERROR = "Error communicating with Home Assistant."
 
 
@@ -908,6 +910,92 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
 
         asyncio.run(scenario())
 
+    def test_disconnect_invalidates_inflight_search_and_temporary_state(
+        self,
+    ):  # pylint: disable=protected-access
+        """An old grant cannot publish its search results even after reconnect."""
+
+        async def scenario(path, store):
+            requested = Event()
+            release = Event()
+            uri = "spotify:track:" + "A" * 22
+
+            def search(**_kwargs):
+                requested.set()
+                if not release.wait(5):
+                    raise TimeoutError
+                return {
+                    "tracks": {
+                        "items": [
+                            {
+                                "artists": [{"name": "Artist"}],
+                                "name": "Song",
+                                "uri": uri,
+                            }
+                        ]
+                    }
+                }
+
+            self.spotify.search.side_effect = search
+            interaction = MagicMock()
+            interaction.response.defer = AsyncMock()
+            interaction.followup.send = AsyncMock()
+            with (
+                patch.object(self.bjornify, "web_grant_store", return_value=store),
+                patch.object(self.bjornify, "AUTOCOMPLETE_DEBOUNCE", 0),
+            ):
+                if path == "autocomplete":
+                    pending = self.bjornify.autocomplete_tracks(interaction, "Song")
+                elif path == "slash":
+                    pending = self.bjornify.add_slash.callback(
+                        interaction, query="Song"
+                    )
+                else:
+                    pending = asyncio.to_thread(
+                        self.bjornify.player_add_item_to_playback_queue, "Song"
+                    )
+                original = asyncio.create_task(pending)
+                fresh = None
+                try:
+                    self.assertTrue(await asyncio.to_thread(requested.wait, 1))
+                    store.forget()
+                    if path == "autocomplete":
+                        forgotten, _ = store.state()
+                        store.commit(forgotten, lambda: None, authorize=True)
+                        fresh = asyncio.create_task(
+                            self.bjornify.autocomplete_tracks(MagicMock(), "Song")
+                        )
+                        await asyncio.sleep(0)
+                finally:
+                    release.set()
+
+                result = await original
+                if fresh is not None:
+                    self.assertEqual(result, [])
+                    self.assertEqual([choice.value for choice in await fresh], [uri])
+                    self.assertEqual(self.spotify.search.call_count, 2)
+                    self.assertEqual(self.bjornify._AUTOCOMPLETE_LATEST, {})
+                    self.assertIsNone(self.bjornify._AUTOCOMPLETE_SEARCH)
+                elif path == "slash":
+                    interaction.followup.send.assert_awaited_once_with(
+                        "❌ Spotify authorization changed. Run the command again when connected.",
+                        ephemeral=True,
+                    )
+                else:
+                    self.assertEqual(
+                        result.outcome, self.bjornify.QueueOutcome.REJECTED
+                    )
+                    self.assertIn("authorization changed", result.message)
+                self.spotify.add_to_queue.assert_not_called()
+
+        for path in ("autocomplete", "slash", "prefix"):
+            with (
+                self.subTest(path=path),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                self.spotify.reset_mock()
+                asyncio.run(scenario(path, GrantStore(Path(directory) / "web.cache")))
+
     def test_429_long_retry_after_does_not_block_command(self):
         """A long rate-limit interval is surfaced without repeated writes."""
         request = MagicMock(
@@ -1142,21 +1230,50 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
                 self.bjornify.bot, "is_owner", new_callable=AsyncMock
             ) as owner,
             patch.object(self.bjornify, "playback_grant_status") as status,
-            patch.object(self.bjornify, "auth_manager") as auth,
+            patch.object(
+                self.bjornify,
+                "web_grant_status",
+                return_value="Refresh expiry unknown.",
+            ),
+            patch.dict(os.environ, {"BJORNIFY_CONNECT_ENABLED": "false"}),
         ):
             owner.return_value = True
             status.return_value = "Connected (playback grant saved)."
-            auth.cache_handler.get_cached_token.return_value = {
-                "refresh_token": "webapi-private-refresh-secret"
-            }
             asyncio.run(self.bjornify.spotify_status.callback(interaction))
         output = interaction.response.send_message.await_args.args[0]
         self.assertIn("Spotify Web API", output)
         self.assertIn("Spotify Connect playback", output)
-        self.assertNotIn("webapi-private-refresh-secret", output)
+        self.assertIn("**Sonos queue fallback:** disabled", output)
         self.assertTrue(
             interaction.response.send_message.await_args.kwargs["ephemeral"]
         )
+
+    def test_only_discord_owner_can_disconnect_selected_grant(self):
+        """Disconnect shares the existing owner check and private response."""
+        for is_owner in (False, True):
+            with self.subTest(is_owner=is_owner):
+                interaction = MagicMock()
+                interaction.response.send_message = AsyncMock()
+                interaction.response.defer = AsyncMock()
+                interaction.followup.send = AsyncMock()
+                with (
+                    patch.object(
+                        self.bjornify.bot, "is_owner", AsyncMock(return_value=is_owner)
+                    ),
+                    patch.object(self.bjornify, "disconnect_grants") as disconnect,
+                ):
+                    choice = self.bjornify.app_commands.Choice(name="web", value="web")
+                    asyncio.run(
+                        self.bjornify.spotify_disconnect.callback(interaction, choice)
+                    )
+                if is_owner:
+                    disconnect.assert_called_once_with("web")
+                    self.assertTrue(
+                        interaction.followup.send.await_args.kwargs["ephemeral"]
+                    )
+                else:
+                    disconnect.assert_not_called()
+                    interaction.response.send_message.assert_awaited_once()
 
     def test_slash_pause_does_not_claim_success_on_failure(self):
         """Pause slash command reports authentication failures accurately."""

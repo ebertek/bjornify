@@ -27,15 +27,18 @@ SpotifyAuthNotifier = importlib.import_module(
     "spotify_notifications"
 ).SpotifyAuthNotifier
 
+GrantStore = importlib.import_module("spotify_grant_store").GrantStore
+
 
 class SpotifyNotificationTests(unittest.TestCase):
     """Verify one-time Discord alerts without contacting Spotify or Discord."""
 
     def setUp(self):
         """Allocate a temporary marker path and register cleanup."""
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.marker = Path(self.directory.name) / "alert-sent"
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.marker = Path(directory.name) / "alert-sent"
+        self.store = GrantStore(self.marker.with_name("web.cache"))
         self.owner = MagicMock()
         self.owner.send = AsyncMock()
         self.channel = MagicMock()
@@ -55,7 +58,11 @@ class SpotifyNotificationTests(unittest.TestCase):
         }
         self.auth.is_token_expired.return_value = True
         self.notice = SpotifyAuthNotifier(
-            self.bot, self.auth, marker_path=self.marker, channel_id="6789"
+            self.bot,
+            self.auth,
+            marker_path=self.marker,
+            channel_id="6789",
+            grant_store=self.store,
         )
 
     def test_no_refresh_authorization_sends_one_dm(self):
@@ -76,10 +83,73 @@ class SpotifyNotificationTests(unittest.TestCase):
         """The marker on the persistent secrets volume survives bot restarts."""
         self.marker.touch()
         again = SpotifyAuthNotifier(
-            self.bot, self.auth, marker_path=self.marker, channel_id="6789"
+            self.bot,
+            self.auth,
+            marker_path=self.marker,
+            channel_id="6789",
+            grant_store=self.store,
         )
         asyncio.run(again.send_alert())
         self.owner.send.assert_not_awaited()
+
+    def test_local_disconnect_suppresses_monitor_and_scheduled_alert(self):
+        """Deliberately forgetting a grant stops refresh and reauthorization DMs."""
+        self.store.forget()
+
+        async def run():
+            await self.notice.check_authorization()
+            await self.notice.send_alert()
+
+        asyncio.run(run())
+        self.auth.cache_handler.get_cached_token.assert_not_called()
+        self.owner.send.assert_not_awaited()
+        self.assertFalse(self.marker.exists())
+
+    def test_disconnect_during_owner_lookup_skips_send_after_reconnect(self):
+        """A newer authorization cannot inherit a notice already waiting for Discord."""
+        self.bot.get_user.return_value = None
+
+        async def lookup(_owner_id):
+            self.store.forget()
+            generation, _ = self.store.state()
+            self.store.commit(generation, lambda: None, authorize=True)
+            return self.owner
+
+        self.bot.fetch_user.side_effect = lookup
+        asyncio.run(self.notice.send_alert())
+        self.bot.fetch_user.assert_awaited_once()
+        self.owner.send.assert_not_awaited()
+        self.channel.send.assert_not_awaited()
+        self.assertFalse(self.marker.exists())
+
+    def test_disconnect_during_channel_lookup_skips_send(self):
+        """Recheck the grant after an awaited lookup of the fallback channel."""
+        self.bot.get_channel.return_value = None
+
+        async def lookup(_channel_id):
+            self.store.forget()
+            return self.channel
+
+        response = MagicMock(status=403, reason="Forbidden")
+        self.owner.send.side_effect = discord.Forbidden(response, "DM disabled")
+        self.bot.fetch_channel.side_effect = lookup
+        asyncio.run(self.notice.send_alert())
+        self.owner.send.assert_awaited_once()
+        self.bot.fetch_channel.assert_awaited_once()
+        self.channel.send.assert_not_awaited()
+        self.assertFalse(self.marker.exists())
+
+    def test_disconnect_while_send_is_already_dispatched_leaves_no_marker(self):
+        """A send already in progress may finish for the disconnected grant."""
+
+        async def send(_message):
+            self.store.forget()
+
+        self.owner.send.side_effect = send
+        asyncio.run(self.notice.send_alert())
+        self.owner.send.assert_awaited_once()
+        self.channel.send.assert_not_awaited()
+        self.assertFalse(self.marker.exists())
 
     def test_invalid_refresh_grant_triggers_alert(self):
         """Spotify's expired-grant signal triggers an owner notification."""

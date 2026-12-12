@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from enum import Enum
 from threading import Lock
 
+import connect_playback_auth
 import discord
 import soco
 import spotipy
@@ -22,12 +23,16 @@ from bot_logging import (
     filter_routine_discord_info,
     suppress_unused_discord_voice_notices,
 )
+from connect_playback_auth import connect_fallback_enabled
 from discord import app_commands
 from discord.ext import commands
 from spotify_auth import (
     SpotifyAuthorizationRequired,
+    locally_disconnected,
     make_auth_manager,
     make_spotify_client,
+    web_grant_status,
+    web_grant_store,
 )
 from spotify_connect_discord_auth import (
     DiscordPlaybackPairings,
@@ -40,8 +45,10 @@ from spotify_connect_queue import (
     queue_restricted_sonos,
 )
 from spotify_devices import select_fallback_device
+from spotify_disconnect import DISCONNECT_NOTE, GRANT_CHOICES, disconnect_grants
 from spotify_discord_auth import SpotifyAuthorizations, start_spotify_callback
 from spotify_errors import is_sonos_device_restriction, spotify_forbidden_message
+from spotify_grant_store import GrantChanged
 from spotify_notifications import SpotifyAuthNotifier
 from spotify_requests import QUOTA_EXCEEDED, retry_after_seconds, web_api_cooldown
 from spotipy.exceptions import SpotifyOauthError
@@ -183,6 +190,8 @@ def remember_playback(playback):
         "seen_at": time.monotonic(),
     }
     with _LAST_PLAYBACK_LOCK:
+        if locally_disconnected():
+            return
         _LAST_PLAYBACK = hint
     _LOGGER.debug(
         "Playback hint updated: name=%s type=%s restricted=%s state=%s",
@@ -264,11 +273,13 @@ class BjornifyBot(commands.Bot):  # pylint: disable=too-few-public-methods
         super().__init__(*args, **kwargs)
         self.spotify_callback_server = None
         self.spotify_monitor_task = None
+        self.spotify_local_state_task = None
 
     async def setup_hook(self):
         """Start the Spotify callback and sync slash commands to the guild."""
         self.spotify_callback_server = start_spotify_callback(spotify_authorizations)
         self.spotify_monitor_task = spotify_notifier.start()
+        self.spotify_local_state_task = asyncio.create_task(monitor_local_grants())
         guild_id_str = os.getenv("GUILD_ID")
         if guild_id_str:
             try:
@@ -296,7 +307,41 @@ bot = BjornifyBot(
     description="Björnify adds requested tracks to Björngrottan's Spotify playback queue",
     intents=intents,
 )
-spotify_notifier = SpotifyAuthNotifier(bot, auth_manager, channel_id=CHANNEL_ID)
+spotify_notifier = SpotifyAuthNotifier(
+    bot, auth_manager, channel_id=CHANNEL_ID, grant_store=web_grant_store()
+)
+
+
+def clear_playback_hint():
+    """Remove local playback metadata after a Web API grant changes."""
+    global _LAST_PLAYBACK  # pylint: disable=global-statement
+    with _LAST_PLAYBACK_LOCK:
+        _LAST_PLAYBACK = None
+
+
+async def monitor_local_grants():
+    """Apply CLI and Discord disconnects to the bot's pending private UI."""
+    web_store = web_grant_store()
+    playback_store = connect_playback_auth.grant_store()
+    web_generation = None
+    while not bot.is_closed():
+        try:
+            current_web, _ = web_store.state()
+            current_playback, playback_disconnected = playback_store.state()
+            spotify_authorizations.discard_stale(current_web)
+            if playback_disconnected:
+                spotify_playback_pairings.discard_stale(current_playback)
+            if current_web != web_generation:
+                if web_generation is not None:
+                    spotify_notifier.clear_alert()
+                _discard_stale_searches(current_web)
+                clear_playback_hint()
+                web_generation = current_web
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            _LOGGER.debug(
+                "Could not read local Spotify grant state (%s)", type(error).__name__
+            )
+        await asyncio.sleep(1)
 
 
 spotify_group = app_commands.Group(
@@ -436,19 +481,47 @@ async def spotify_status(interaction):
         )
         return
 
-    cached = auth_manager.cache_handler.get_cached_token()
-    status = (
-        "Spotify authorization is saved. Try a playback command to verify it."
-        if cached and cached.get("refresh_token")
-        else "Spotify is not connected. Run /spotify connect."
+    status, playback = await asyncio.gather(
+        asyncio.to_thread(web_grant_status), asyncio.to_thread(playback_grant_status)
     )
-    playback = playback_grant_status()
     if spotify_playback_pairings.pending:
-        playback = "Pairing pending. Approve the code from /spotify connect-playback."
+        playback += " Pairing pending."
+    enabled = "enabled" if connect_fallback_enabled() else "disabled"
     await interaction.response.send_message(
-        f"**Spotify Web API:** {status}\n**Spotify Connect playback:** {playback}",
+        f"**Spotify Web API:** {status}\n"
+        f"**Spotify Connect playback:** {playback}\n"
+        f"**Sonos queue fallback:** {enabled}\n"
+        "Status reflects local files only.",
         ephemeral=True,
     )
+
+
+@spotify_group.command(
+    name="disconnect", description="Forget local Spotify credentials (owner only)"
+)
+@app_commands.choices(
+    grant=[app_commands.Choice(name=value, value=value) for value in GRANT_CHOICES]
+)
+async def spotify_disconnect(interaction, grant: app_commands.Choice[str]):
+    """Forget the selected grant and invalidate previously started OAuth work."""
+    if not await bot.is_owner(interaction.user):
+        await interaction.response.send_message(
+            "Only the bot owner can disconnect Spotify.", ephemeral=True
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await asyncio.to_thread(disconnect_grants, grant.value)
+    except (OSError, ValueError, TypeError, KeyError):
+        await interaction.followup.send(
+            "Local Spotify disconnect could not complete. Check cache permissions and retry.",
+            ephemeral=True,
+        )
+        return
+    if grant.value in ("web", "both"):
+        _discard_stale_searches(web_grant_store().state()[0])
+        clear_playback_hint()
+    await interaction.followup.send(DISCONNECT_NOTE, ephemeral=True)
 
 
 bot.tree.add_command(spotify_group)
@@ -493,14 +566,19 @@ def spotify_request(method, *args, **kwargs):
 
 def spotify_error_message(error):  # pylint: disable=too-many-return-statements
     """Return a safe, actionable message without leaking tokens or API URLs."""
+    if isinstance(error, GrantChanged):
+        return "Spotify authorization changed. Run the command again when connected."
+
     if isinstance(error, SpotifyAuthorizationRequired):
-        _LOGGER.warning("Spotify authorization required; notifying the bot owner")
         spotify_notifier.schedule_alert()
         return "Spotify needs to be reconnected by the bot owner."
 
     if isinstance(error, SpotifyOauthError):
-        _LOGGER.warning("Spotify OAuth failure: %s", error.error or "unknown")
-        return "Spotify authorization failed. Ask the bot owner to reconnect Spotify."
+        if error.error == "invalid_client":
+            _LOGGER.warning("Spotify rejected the Web API OAuth client configuration")
+            return "Spotify rejected the OAuth client configuration. Ask the bot owner to check it."
+        _LOGGER.warning("Spotify Web API OAuth request failed")
+        return "Spotify authorization is temporarily unavailable. Try again later."
 
     if isinstance(error, spotipy.exceptions.SpotifyException):
         _LOGGER.warning(
@@ -1055,18 +1133,51 @@ def player_add_track(
         return QueueResult("Failed to add track to queue.")
 
 
+def _web_search_generation():
+    """Capture the active Web grant before looking up Spotify metadata."""
+    generation, disconnected = web_grant_store().state()
+    if disconnected:
+        raise GrantChanged()
+    return generation
+
+
+def _check_web_search_generation(generation):
+    """Stop using search results when the original grant changed."""
+    if _web_search_generation() != generation:
+        raise GrantChanged()
+
+
+def _spotify_metadata(generation, method, *args, **kwargs):
+    """Discard metadata and errors from requests invalidated during Spotify I/O."""
+    _check_web_search_generation(generation)
+    try:
+        return spotify_request(method, *args, **kwargs)
+    finally:
+        _check_web_search_generation(generation)
+
+
+def _queue_search_result(generation, uri, artist, title):
+    """Queue only results that still belong to the same Spotify authorization."""
+    _check_web_search_generation(generation)
+    return player_add_track(uri, artist, title)
+
+
 def player_add_item_to_playback_queue(query):
     """Add the track to the playback queue if there are any search results"""
     try:
+        generation = _web_search_generation()
         # Get the top result for the query: GET tracks.items[0].uri
         if query.startswith("spotify:track:"):
-            track = spotify_request(spotify.track, query)
-            return player_add_track(
+            track = _spotify_metadata(generation, spotify.track, query)
+            return _queue_search_result(
+                generation,
                 query,
                 ", ".join(artist["name"] for artist in track["artists"]),
                 track["name"],
             )
-        search_results = spotify_request(spotify.search, q=query, limit=1, type="track")
+        search_results = _spotify_metadata(
+            generation, spotify.search, q=query, limit=1, type="track"
+        )
         search_items = search_results["tracks"]["items"]
 
         if len(search_items) > 0:
@@ -1074,7 +1185,7 @@ def player_add_item_to_playback_queue(query):
             name = search_items[0]["name"]
             uri = search_items[0]["uri"]
             _LOGGER.debug("Artist: %s, name: %s, uri: %s", artist, name, uri)
-            return player_add_track(uri, artist, name)
+            return _queue_search_result(generation, uri, artist, name)
 
         _LOGGER.debug("No search results")
         return QueueResult("No search results.")
@@ -1082,6 +1193,7 @@ def player_add_item_to_playback_queue(query):
         spotipy.exceptions.SpotifyException,
         SpotifyOauthError,
         SpotifyAuthorizationRequired,
+        GrantChanged,
     ) as error:
         return QueueResult(spotify_error_message(error))
     except Exception:  # pylint: disable=broad-exception-caught
@@ -1235,16 +1347,30 @@ def get_now_playing_embed():  # pylint: disable=too-many-locals, too-many-statem
 
 AUTOCOMPLETE_DEBOUNCE = 0.15
 AUTOCOMPLETE_BUDGET = 1.5
-_AUTOCOMPLETE_LATEST: dict[int, object] = {}
-_AUTOCOMPLETE_SEARCH: tuple[str, asyncio.Task] | None = None
+_AUTOCOMPLETE_LATEST: dict[int, tuple[str, object]] = {}
+_AUTOCOMPLETE_SEARCH: tuple[tuple[str, str], asyncio.Task] | None = None
 
 
-async def _search_track_choices(current):
+def _discard_stale_searches(generation):
+    """Drop pending requests from former grants while their worker winds down."""
+    for requester, request in list(_AUTOCOMPLETE_LATEST.items()):
+        if request[0] != generation:
+            del _AUTOCOMPLETE_LATEST[requester]
+
+
+async def _search_track_choices(generation, current):
     """Fetch one set of choices and keep errors out of optional suggestions."""
     try:
         results = await asyncio.to_thread(
-            spotify_request, spotify.search, q=current, limit=5, type="track"
+            _spotify_metadata,
+            generation,
+            spotify.search,
+            q=current,
+            limit=5,
+            type="track",
         )
+    except GrantChanged:
+        return []
     except (
         spotipy.exceptions.SpotifyException,
         SpotifyOauthError,
@@ -1267,11 +1393,14 @@ async def _search_track_choices(current):
 async def _latest_track_choices(requester, request, current):
     """Wait for the sole worker while this interaction is still current."""
     global _AUTOCOMPLETE_SEARCH  # pylint: disable=global-statement
+    generation = request[0]
+    key = generation, current
     while _AUTOCOMPLETE_LATEST.get(requester) is request:
+        _check_web_search_generation(generation)
         active = _AUTOCOMPLETE_SEARCH
         if active is None:
-            search = asyncio.create_task(_search_track_choices(current))
-            active = _AUTOCOMPLETE_SEARCH = current, search
+            search = asyncio.create_task(_search_track_choices(generation, current))
+            active = _AUTOCOMPLETE_SEARCH = key, search
 
             def forget(completed):
                 """Release the worker slot even if all waiting interactions expired."""
@@ -1281,9 +1410,10 @@ async def _latest_track_choices(requester, request, current):
                     _LOGGER.warning("Spotify autocomplete search failed")
 
             search.add_done_callback(forget)
-        query, search = active
+        active_key, search = active
         await asyncio.wait((search,))
-        if query == current and _AUTOCOMPLETE_LATEST.get(requester) is request:
+        if active_key == key and _AUTOCOMPLETE_LATEST.get(requester) is request:
+            _check_web_search_generation(generation)
             return search.result()
     return []
 
@@ -1291,19 +1421,21 @@ async def _latest_track_choices(requester, request, current):
 async def autocomplete_tracks(interaction: discord.Interaction, current: str):
     """Debounce stale input and search the latest query within the response budget."""
     requester = interaction.user.id
-    request = object()
-    _AUTOCOMPLETE_LATEST[requester] = request
+    request = None
     current = current.strip()
+    if not current:
+        _AUTOCOMPLETE_LATEST.pop(requester, None)
+        return []
     try:
-        if not current:
-            return []
+        request = _web_search_generation(), object()
+        _AUTOCOMPLETE_LATEST[requester] = request
         async with asyncio.timeout(AUTOCOMPLETE_BUDGET):
             await asyncio.sleep(AUTOCOMPLETE_DEBOUNCE)
             return await _latest_track_choices(requester, request, current)
-    except (TimeoutError, KeyError, TypeError, IndexError):
+    except (TimeoutError, KeyError, TypeError, IndexError, GrantChanged):
         return []
     finally:
-        if _AUTOCOMPLETE_LATEST.get(requester) is request:
+        if request is not None and _AUTOCOMPLETE_LATEST.get(requester) is request:
             _AUTOCOMPLETE_LATEST.pop(requester, None)
 
 
@@ -1327,15 +1459,21 @@ async def add_slash(
     if query.startswith("spotify:track:"):
         await interaction.response.defer()
         try:
-            track = await asyncio.to_thread(spotify_request, spotify.track, query)
+            generation = _web_search_generation()
+            track = await asyncio.to_thread(
+                _spotify_metadata, generation, spotify.track, query
+            )
             title = track["name"]
             artist = ", ".join(a["name"] for a in track["artists"])
-            result = await asyncio.to_thread(player_add_track, query, artist, title)
+            result = await asyncio.to_thread(
+                _queue_search_result, generation, query, artist, title
+            )
             await send_queue_followup(interaction, result)
         except (
             spotipy.exceptions.SpotifyException,
             SpotifyOauthError,
             SpotifyAuthorizationRequired,
+            GrantChanged,
         ) as error:
             await interaction.followup.send(
                 f"❌ {spotify_error_message(error)}", ephemeral=True
@@ -1344,9 +1482,16 @@ async def add_slash(
 
     await interaction.response.defer()
     try:
+        generation = _web_search_generation()
         results = await asyncio.to_thread(
-            spotify_request, spotify.search, q=query, limit=5, type="track"
+            _spotify_metadata,
+            generation,
+            spotify.search,
+            q=query,
+            limit=5,
+            type="track",
         )
+        _check_web_search_generation(generation)
         tracks = results.get("tracks", {}).get("items", [])
 
         if not tracks:
@@ -1394,11 +1539,13 @@ async def add_slash(
                 uri = self.values[0]
                 try:
                     await interaction_dropdown.response.defer()
-                    track = await asyncio.to_thread(spotify_request, spotify.track, uri)
+                    track = await asyncio.to_thread(
+                        _spotify_metadata, generation, spotify.track, uri
+                    )
                     title = track["name"]
                     artist = ", ".join(a["name"] for a in track["artists"])
                     result = await asyncio.to_thread(
-                        player_add_track, uri, artist, title
+                        _queue_search_result, generation, uri, artist, title
                     )
                     self.disabled = result.outcome is not QueueOutcome.REJECTED
                     await send_queue_followup(interaction_dropdown, result)
@@ -1410,6 +1557,7 @@ async def add_slash(
                     spotipy.exceptions.SpotifyException,
                     SpotifyOauthError,
                     SpotifyAuthorizationRequired,
+                    GrantChanged,
                 ) as error:
                     await interaction_dropdown.followup.send(
                         f"❌ {spotify_error_message(error)}", ephemeral=True
@@ -1438,6 +1586,7 @@ async def add_slash(
         spotipy.exceptions.SpotifyException,
         SpotifyOauthError,
         SpotifyAuthorizationRequired,
+        GrantChanged,
     ) as error:
         await interaction.followup.send(
             f"❌ {spotify_error_message(error)}", ephemeral=True
@@ -1489,11 +1638,11 @@ async def main():
 async def shutdown():
     """Handle graceful shutdown of the bot."""
     _LOGGER.info("Received stop signal. Shutting down gracefully...")
-    monitor = getattr(bot, "spotify_monitor_task", None)
-    if monitor is not None:
-        monitor.cancel()
-        with suppress(asyncio.CancelledError):
-            await monitor
+    for task in (bot.spotify_monitor_task, bot.spotify_local_state_task):
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
     await bot.close()
     server = getattr(bot, "spotify_callback_server", None)
     if server is not None:

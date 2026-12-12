@@ -193,6 +193,56 @@ class PlaybackDeviceAuthTests(unittest.TestCase):
         self.assertEqual(result["refresh_token"], "old-refresh")
         self.assertEqual(call.call_args.args[1]["grant_type"], "refresh_token")
 
+    def test_connect_refresh_distinguishes_invalid_and_temporary_grants(self):
+        """Only Spotify's invalid-grant responses erase the Connect cache."""
+        for code, error_class in (
+            ("invalid_client", helper.PlaybackOAuthConfigurationError),
+            ("server_error", helper.PlaybackOAuthUnavailable),
+            ("invalid_grant", helper.PlaybackGrantRequired),
+        ):
+            with self.subTest(code=code):
+                helper.save_grant(
+                    {
+                        "access_token": "old-access",
+                        "refresh_token": "old-refresh",
+                        "expires_in": 1,
+                    }
+                )
+                with (
+                    patch.object(helper, "spotify_post", return_value={"error": code}),
+                    self.assertRaises(error_class),
+                ):
+                    helper.valid_grant()
+                self.assertEqual(self.cache.exists(), code != "invalid_grant")
+
+    def test_connect_refresh_rotation_and_disconnect_race(self):
+        """Keep a rotated token and reject a subsequent stale refresh result."""
+        helper.save_grant(
+            {
+                "access_token": "old-access",
+                "refresh_token": "old-refresh",
+                "expires_in": 1,
+            }
+        )
+        reply = {
+            "access_token": "new-access",
+            "refresh_token": "rotated-refresh",
+            "expires_in": 1,
+        }
+        with patch.object(helper, "spotify_post", return_value=reply):
+            self.assertEqual(helper.valid_grant()["refresh_token"], "rotated-refresh")
+
+        def disconnect(_url, _fields):
+            helper.grant_store().forget()
+            return reply
+
+        with (
+            patch.object(helper, "spotify_post", side_effect=disconnect),
+            self.assertRaises(helper.GrantChanged),
+        ):
+            helper.valid_grant()
+        self.assertFalse(self.cache.exists())
+
     def test_pipe_refuses_terminal_output(self):
         """No access token may be pasted accidentally to a terminal."""
         with patch.object(helper.sys, "stdout", io.StringIO()) as output:

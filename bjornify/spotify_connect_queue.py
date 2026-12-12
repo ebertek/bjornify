@@ -10,12 +10,16 @@ import importlib
 import ipaddress
 import json
 import logging
-import os
 import re
 import subprocess
 
 import requests
 import soco
+from connect_playback_auth import (
+    PlaybackGrantRequired,
+    PlaybackOAuthConfigurationError,
+    connect_fallback_enabled,
+)
 from spotify_requests import QUOTA_EXCEEDED, web_api_cooldown
 from spotipy.exceptions import SpotifyException
 
@@ -27,6 +31,9 @@ PREFLIGHT_COOLDOWN_MESSAGE = (
 )
 PREFLIGHT_REFUSED_MESSAGE = "Spotify Connect could not verify the active session."
 CONNECT_START_FAILURE_MESSAGE = "Spotify Connect could not start."
+PLAYBACK_GRANT_UNAVAILABLE_MESSAGE = (
+    "Connect playback authorization is temporarily unavailable."
+)
 LAN_TIMEOUT = (2, 4)
 MAX_ZERO_CONF_BYTES = 16 * 1024
 VALID_DEVICE_ID = re.compile(r"[0-9a-fA-F]{40}\Z")
@@ -43,11 +50,6 @@ class ConnectQueueError(RuntimeError):
 
 class ConnectQueueUncertain(ConnectQueueError):
     """The subprocess may have sent a write; the caller must not replay it."""
-
-
-def connect_fallback_enabled():
-    """Report the existing queue-only switch."""
-    return os.getenv("BJORNIFY_CONNECT_ENABLED", "true").lower() in {"true", "1", "yes"}
 
 
 def private_sonos_ip(value):
@@ -208,6 +210,8 @@ def queue_restricted_sonos(
     playback_auth = importlib.import_module("connect_playback_auth")
     try:
         grant = playback_auth.valid_grant()
+    except (PlaybackGrantRequired, PlaybackOAuthConfigurationError) as error:
+        raise ConnectQueueError(str(error)) from error
     except (
         ValueError,
         TypeError,
@@ -215,9 +219,7 @@ def queue_restricted_sonos(
         KeyError,
         requests.RequestException,
     ) as error:
-        raise ConnectQueueError(
-            "Connect playback authorization is missing or expired; pair Spotify again."
-        ) from error
+        raise ConnectQueueError(PLAYBACK_GRANT_UNAVAILABLE_MESSAGE) from error
     playback_token = grant.get("access_token")
     if not isinstance(playback_token, str) or not playback_token:
         raise ConnectQueueError("Spotify Connect playback authorization is missing.")

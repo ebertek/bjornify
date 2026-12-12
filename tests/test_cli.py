@@ -8,7 +8,9 @@ import importlib
 import io
 import json
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -42,6 +44,33 @@ class UnifiedCliTests(unittest.TestCase):
                 self.assertEqual(cli.main(["connect", operation]), 0)
                 main.assert_called_with([operation])
             self.assertEqual(main.call_count, 3)
+
+    def test_disconnect_changes_only_selected_local_grants(self):
+        """The unified CLI forgets web, playback, or both without calls to Spotify."""
+        for selection in ("web", "playback", "both"):
+            with (
+                self.subTest(selection=selection),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                paths = Path(directory)
+                web = paths / "web.cache"
+                playback = paths / "playback.cache"
+                marker = paths / "notified"
+                for file in (web, playback, marker):
+                    file.write_text("synthetic-secret", encoding="utf-8")
+                with (
+                    patch.object(cli.spotify_auth, "TOKEN_CACHE_PATH", web),
+                    patch.object(cli.connect_playback_auth, "CACHE_PATH", playback),
+                    patch("spotify_disconnect.ALERT_MARKER", marker),
+                    io.StringIO() as output,
+                    redirect_stdout(output),
+                ):
+                    self.assertEqual(cli.main(["spotify", "disconnect", selection]), 0)
+                    self.assertIn("Remove Access", output.getvalue())
+                    self.assertNotIn("synthetic-secret", output.getvalue())
+                self.assertEqual(web.exists(), selection == "playback")
+                self.assertEqual(playback.exists(), selection == "web")
+                self.assertEqual(marker.exists(), selection == "playback")
 
     def test_private_token_pipes_remain_internal_only(self):
         """Keep raw token operations out of the administrator CLI."""

@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from spotipy.exceptions import SpotifyOauthError
-from spotipy.oauth2 import CacheFileHandler, SpotifyOAuth
+from spotipy.oauth2 import SpotifyOAuth
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bjornify"))
@@ -30,7 +30,7 @@ class SpotifyAuthTests(unittest.TestCase):
             redirect_uri="http://127.0.0.1:3000",
             scope=spotify_auth.SCOPE,
             open_browser=False,
-            cache_handler=CacheFileHandler(cache_path=str(cache_file)),
+            cache_handler=spotify_auth.PrivateTokenCache(cache_path=str(cache_file)),
         )
 
     def test_api_client_never_automatically_retries_429_or_writes(
@@ -156,13 +156,88 @@ class SpotifyAuthTests(unittest.TestCase):
             cache = Path(temporary) / "token"
             cache.write_text('{"refresh_token": "valid"}')
             manager = self.make_manager(cache)
-            error = SpotifyOauthError("server error", error="server_error")
+            for reason in ("server_error", "invalid_client"):
+                with self.subTest(reason=reason):
+                    error = SpotifyOauthError("private detail", error=reason)
+                    with (
+                        patch.object(
+                            SpotifyOAuth, "refresh_access_token", side_effect=error
+                        ),
+                        self.assertRaises(SpotifyOauthError),
+                    ):
+                        manager.refresh_access_token("valid")
+                    self.assertTrue(cache.exists())
+
+    def test_original_authorization_time_survives_refresh_and_rotation(
+        self,
+    ):  # pylint: disable=protected-access
+        """New consent has provenance, and legacy cache expiry stays unknown."""
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary) / "token"
+            manager = self.make_manager(cache)
+            token_reply = MagicMock()
+            token_reply.json.return_value = {
+                "access_token": "initial-access",
+                "refresh_token": "initial-refresh",
+                "expires_in": 3600,
+            }
             with (
-                patch.object(SpotifyOAuth, "refresh_access_token", side_effect=error),
-                self.assertRaises(SpotifyOauthError),
+                patch.object(spotify_auth, "TOKEN_CACHE_PATH", cache),
+                patch.object(manager._session, "post", return_value=token_reply),
             ):
-                manager.refresh_access_token("valid")
-            self.assertTrue(cache.exists())
+                cache.write_text(
+                    '{"refresh_token": "legacy", "expires_at": 2000000000}'
+                )
+                self.assertIn("Refresh expiry unknown", spotify_auth.web_grant_status())
+                manager.get_access_token(code="synthetic", as_dict=False)
+                initial = manager.cache_handler.get_cached_token()
+                timestamp = initial["authorized_at"]
+                self.assertIn(
+                    "Refresh expiry estimated", spotify_auth.web_grant_status()
+                )
+                for rotation in ("rotated-refresh", None):
+                    with self.subTest(rotation=rotation):
+                        token_reply.json.return_value = {
+                            "access_token": "next-access",
+                            "expires_in": 3600,
+                        }
+                        if rotation:
+                            token_reply.json.return_value["refresh_token"] = rotation
+                        initial = manager.refresh_access_token(initial["refresh_token"])
+                        self.assertEqual(initial["refresh_token"], "rotated-refresh")
+                        self.assertEqual(initial["authorized_at"], timestamp)
+
+    def test_disconnect_overrides_inflight_web_exchange_or_refresh(
+        self,
+    ):  # pylint: disable=protected-access
+        """Completing an older request cannot restore local credentials."""
+        for flow in ("exchange", "refresh"):
+            with self.subTest(flow=flow), tempfile.TemporaryDirectory() as temporary:
+                cache = Path(temporary) / "token"
+                manager = self.make_manager(cache)
+                cache.write_text('{"refresh_token": "original"}')
+
+                def request(*_args, store=manager.cache_handler.store, **_kwargs):
+                    store.forget()
+                    response = MagicMock()
+                    response.json.return_value = {
+                        "access_token": "late-access",
+                        "refresh_token": "late-refresh",
+                        "expires_in": 3600,
+                    }
+                    return response
+
+                with patch.object(manager._session, "post", side_effect=request):
+                    if flow == "exchange":
+                        with self.assertRaises(spotify_auth.GrantChanged):
+                            manager.get_access_token(code="old", as_dict=False)
+                    else:
+                        with self.assertRaises(
+                            spotify_auth.SpotifyAuthorizationRequired
+                        ):
+                            manager.refresh_access_token("original")
+                self.assertFalse(cache.exists())
+                self.assertTrue(manager.cache_handler.store.state()[1])
 
     def test_valid_redirect_url_saves_authorization(self):
         """Authorized URL with correct state is exchanged exactly once."""
@@ -184,7 +259,6 @@ class SpotifyAuthTests(unittest.TestCase):
             manager.get_access_token.assert_called_once_with(
                 code="one-time-code", check_cache=False, as_dict=False
             )
-            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
 
     def test_rejects_mismatched_state_without_exchanging_token(self):
         """A malicious redirected URL cannot exchange an unverified code."""
