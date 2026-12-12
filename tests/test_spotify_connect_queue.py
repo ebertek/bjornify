@@ -5,16 +5,19 @@ No test contacts Spotify, Sonos, Discord, or a real librespot process.
 
 import importlib
 import json
+import os
 import subprocess
 import sys
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bjornify"))
 
 connect_queue = importlib.import_module("spotify_connect_queue")
+spotify_requests = importlib.import_module("spotify_requests")
 ConnectQueueError = connect_queue.ConnectQueueError
 get_receiver_id = connect_queue.get_receiver_id
 personal_access_token = connect_queue.personal_access_token
@@ -153,10 +156,10 @@ class ConnectQueueTests(unittest.TestCase):
         self.assertEqual(args[0][-1], "--confirm-write")
         self.assertNotIn("personal-access", repr(args))
         self.assertNotIn("playback-access", repr(args))
-        self.assertEqual(
-            json.loads(kwargs["input"]),
-            {"playback_token": "playback-access", "web_api_token": "personal-access"},
-        )
+        envelope = json.loads(kwargs["input"])
+        self.assertEqual(envelope["playback_token"], "playback-access")
+        self.assertEqual(envelope["web_api_token"], "personal-access")
+        self.assertEqual(kwargs["pass_fds"], (envelope["web_preflight_fd"],))
         self.assertFalse(kwargs["check"])
 
     def test_refuse_inactive_or_unrestricted_session_before_discovery(self):
@@ -203,6 +206,47 @@ class ConnectQueueTests(unittest.TestCase):
         ):
             queue_restricted_sonos(TRACK_URI, self.playback, self.auth)
         command.assert_called_once()
+
+    def test_concurrent_cooldown_cancels_native_preflight(self):
+        """The inherited permit changes while the child is still doing preflight work."""
+        gate = spotify_requests.SpotifyCooldown()
+
+        def run(*_args, **kwargs):
+            descriptor = kwargs["pass_fds"][0]
+            self.assertEqual(os.pread(descriptor, 1, 0), b"0")
+            throttle = connect_queue.SpotifyException(
+                429, -1, "quota", reason="QUOTA_EXCEEDED", headers={"Retry-After": "30"}
+            )
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(gate.record, throttle).result(timeout=2)
+            self.assertEqual(os.pread(descriptor, 1, 0), b"1")
+            return subprocess.CompletedProcess([], 1, "WEB_API_COOLDOWN\n", "")
+
+        with (
+            patch("spotify_connect_queue.web_api_cooldown", gate),
+            patch("spotify_connect_queue.soco.discover", return_value={self.speaker}),
+            patch(
+                "spotify_connect_queue.get_receiver_id",
+                return_value=("Sunroom", "SPEAKER", SONOS_ID),
+            ),
+            patch.dict(sys.modules, {"connect_playback_auth": self.playback_module}),
+            patch("spotify_connect_queue.subprocess.run", side_effect=run) as command,
+            self.assertRaises(connect_queue.SpotifyException) as limited,
+        ):
+            queue_restricted_sonos(TRACK_URI, self.playback, self.auth)
+        self.assertEqual(limited.exception.reason, "QUOTA_EXCEEDED")
+        command.assert_called_once()
+
+    def test_disabled_queue_fallback_stops_before_discovery_or_auth(self):
+        """The existing switch limits only the private queue entry point."""
+        with (
+            patch.dict(os.environ, {"BJORNIFY_CONNECT_ENABLED": "false"}),
+            patch("spotify_connect_queue.soco.discover") as discover,
+            self.assertRaisesRegex(ConnectQueueError, "disabled"),
+        ):
+            queue_restricted_sonos(TRACK_URI, self.playback, self.auth)
+        discover.assert_not_called()
+        self.auth.get_access_token.assert_not_called()
 
     def test_missing_playback_grant_never_starts_process(self):
         """Explicit device pairing is required before any Connect write."""

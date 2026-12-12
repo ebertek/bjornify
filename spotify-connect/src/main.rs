@@ -116,6 +116,7 @@ fn mode(args: &[String]) -> (String, Mode) {
 struct ConnectTokens {
     playback: String,
     web_api: Option<String>,
+    web_preflight_fd: Option<u32>,
 }
 
 fn parse_tokens(raw: &str, mode: &Mode) -> Result<ConnectTokens, &'static str> {
@@ -140,9 +141,20 @@ fn parse_tokens(raw: &str, mode: &Mode) -> Result<ConnectTokens, &'static str> {
             if playback == web_api {
                 return Err("Playback and Web API grants must be distinct");
             }
+            let web_preflight_fd = data
+                .get("web_preflight_fd")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|fd| u32::try_from(fd).ok())
+                        .filter(|fd| *fd >= 3)
+                        .ok_or("Invalid Web API preflight permit")
+                })
+                .transpose()?;
             Ok(ConnectTokens {
                 playback: playback.to_owned(),
                 web_api: Some(web_api.to_owned()),
+                web_preflight_fd,
             })
         }
         _ => {
@@ -152,6 +164,7 @@ fn parse_tokens(raw: &str, mode: &Mode) -> Result<ConnectTokens, &'static str> {
             Ok(ConnectTokens {
                 playback: raw.to_owned(),
                 web_api: None,
+                web_preflight_fd: None,
             })
         }
     }
@@ -178,27 +191,77 @@ fn parse_target(value: &Value) -> Option<Target> {
     })
 }
 
-async fn get_playback(token: &str) -> Result<Option<Value>, &'static str> {
-    let response = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        Client::new()
-            .get("https://api.spotify.com/v1/me/player")
-            .bearer_auth(token)
-            .send(),
-    )
-    .await
-    .map_err(|_| "Spotify playback lookup timed out")?
-    .map_err(|_| "Spotify playback lookup failed")?;
+fn web_preflight_allowed(descriptor: Option<u32>) -> bool {
+    let Some(fd) = descriptor else {
+        return true; // Standalone diagnostics and administrator invocation.
+    };
+    let mut permit = [0];
+    std::fs::File::open(format!("/proc/self/fd/{fd}"))
+        .and_then(|mut file| file.read_exact(&mut permit))
+        .is_ok()
+        && permit == *b"0"
+}
+
+enum PlaybackLookupError {
+    Failed(&'static str),
+    RateLimited { quota: bool, delay: Option<u64> },
+}
+
+impl std::fmt::Display for PlaybackLookupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(message) => formatter.write_str(message),
+            Self::RateLimited { .. } => formatter.write_str("Spotify returned HTTP 429"),
+        }
+    }
+}
+
+fn playback_limit(
+    headers: &reqwest::header::HeaderMap,
+    body: Option<&Value>,
+) -> PlaybackLookupError {
+    let delay = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
+        })
+        .and_then(|value| value.parse().ok());
+    let quota = body
+        .and_then(|value| value.pointer("/error/reason"))
+        .and_then(Value::as_str)
+        == Some("QUOTA_EXCEEDED");
+    PlaybackLookupError::RateLimited { quota, delay }
+}
+
+async fn get_playback(token: &str) -> Result<Option<Value>, PlaybackLookupError> {
+    use PlaybackLookupError::Failed;
+
+    let response = Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|_| Failed("Could not create Spotify Web API client"))?
+        .get("https://api.spotify.com/v1/me/player")
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| Failed("Spotify playback lookup failed"))?;
     if response.status() == StatusCode::NO_CONTENT {
         return Ok(None);
     }
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        let headers = response.headers().clone();
+        let body = response.json().await.ok();
+        return Err(playback_limit(&headers, body.as_ref()));
+    }
     if !response.status().is_success() {
-        return Err("Spotify playback lookup returned an HTTP error");
+        return Err(Failed("Spotify playback lookup returned an HTTP error"));
     }
     let value: Value = response
         .json()
         .await
-        .map_err(|_| "Spotify playback lookup returned invalid JSON")?;
+        .map_err(|_| Failed("Spotify playback lookup returned invalid JSON"))?;
     Ok(Some(value))
 }
 
@@ -538,8 +601,20 @@ async fn main() {
                 }
             };
             let web_api_token = tokens.web_api.as_deref().expect("Dual grant required");
+            // Björnify can close the permit if a concurrent Web API call returns
+            // 429 while this process is verifying the receiver or logging in.
+            if !web_preflight_allowed(tokens.web_preflight_fd) {
+                println!("WEB_API_COOLDOWN");
+                std::process::exit(1);
+            }
             let playback = match get_playback(web_api_token).await {
                 Ok(Some(value)) => value,
+                Err(PlaybackLookupError::RateLimited { quota, delay }) => {
+                    let kind = if quota { "quota" } else { "rate" };
+                    let seconds = delay.map_or_else(|| "unknown".to_owned(), |d| d.to_string());
+                    println!("WEB_API_429 {kind} {seconds}");
+                    std::process::exit(1);
+                }
                 _ => {
                     eprintln!("REFUSED: Could not verify Spotify's current playback.");
                     std::process::exit(1);
@@ -608,6 +683,28 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_preserves_only_structured_rate_limit_fields() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "120".parse().unwrap());
+        let reply = json!({"error": {"reason": "QUOTA_EXCEEDED", "message": "ignored"}});
+        assert!(matches!(
+            playback_limit(&headers, Some(&reply)),
+            PlaybackLookupError::RateLimited {
+                quota: true,
+                delay: Some(120)
+            }
+        ));
+        headers.insert(reqwest::header::RETRY_AFTER, "invalid".parse().unwrap());
+        assert!(matches!(
+            playback_limit(&headers, None),
+            PlaybackLookupError::RateLimited {
+                quota: false,
+                delay: None
+            }
+        ));
+    }
 
     #[test]
     fn queue_write_refuses_single_token_or_duplicate_grants() {

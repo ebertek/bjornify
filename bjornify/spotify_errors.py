@@ -3,10 +3,19 @@
 
 def is_sonos_device_restriction(error):
     """Distinguish a restricted device from unrelated HTTP 403 responses."""
-    detail = f"{error.reason or ''} {error.msg or ''}".lower()
-    return error.http_status == 403 and (
-        "restricted device" in detail or "restriction violated" in detail
-    )
+    if error.http_status != 403:
+        return False
+    reason = str(error.reason or "").upper()
+    if reason == "RESTRICTED_DEVICE":
+        return True
+    if reason not in ("", "UNKNOWN"):
+        return False
+    # Spotipy prefixes the provider message with "<request URL>:\n ".
+    detail = str(error.msg or "")
+    if detail.startswith("https://api.spotify.com/"):
+        _, _, detail = detail.partition(":\n")
+    detail = detail.strip().lower().rstrip(".")
+    return detail in {"restricted device", "player command failed: restricted device"}
 
 
 def spotify_forbidden_message(error):
@@ -16,7 +25,4 @@ def spotify_forbidden_message(error):
             "Spotify cannot add to this restricted device's queue. "
             "The song was NOT queued; add it using the Spotify app."
         )
-    return (
-        "Spotify denied access (403). Check Premium, Development Mode "
-        "allowlisting and app permissions."
-    )
+    return "Spotify denied access (403). Check Premium, app access and permissions."

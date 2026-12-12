@@ -16,10 +16,17 @@ import subprocess
 
 import requests
 import soco
+from spotify_requests import QUOTA_EXCEEDED, web_api_cooldown
+from spotipy.exceptions import SpotifyException
 
 _LOGGER = logging.getLogger(__name__)
 CONNECT_BINARY = "/usr/local/bin/bjornify-connect"
 CONNECT_TIMEOUT_SECONDS = 65
+PREFLIGHT_COOLDOWN_MESSAGE = (
+    "Spotify entered a cooldown before the Connect preflight. Try again."
+)
+PREFLIGHT_REFUSED_MESSAGE = "Spotify Connect could not verify the active session."
+CONNECT_START_FAILURE_MESSAGE = "Spotify Connect could not start."
 LAN_TIMEOUT = (2, 4)
 MAX_ZERO_CONF_BYTES = 16 * 1024
 VALID_DEVICE_ID = re.compile(r"[0-9a-fA-F]{40}\Z")
@@ -32,6 +39,15 @@ PRIVATE_NETWORKS = tuple(
 
 class ConnectQueueError(RuntimeError):
     """Safe, actionable queue failure without OAuth or receiver secrets."""
+
+
+class ConnectQueueUncertain(ConnectQueueError):
+    """The subprocess may have sent a write; the caller must not replay it."""
+
+
+def connect_fallback_enabled():
+    """Report the existing queue-only switch."""
+    return os.getenv("BJORNIFY_CONNECT_ENABLED", "true").lower() in {"true", "1", "yes"}
 
 
 def private_sonos_ip(value):
@@ -125,6 +141,32 @@ def personal_access_token(auth_manager):
     return token
 
 
+def _check_preflight_status(completed):
+    """Read only the native child's fixed Web API 429 status line."""
+    if completed.returncode == 1 and completed.stdout.strip() == "WEB_API_COOLDOWN":
+        web_api_cooldown.check()
+        raise ConnectQueueError(PREFLIGHT_COOLDOWN_MESSAGE)
+    if completed.returncode == 1:
+        limited = re.fullmatch(
+            r"WEB_API_429 (quota|rate) ([0-9]{1,12}|unknown)\n?", completed.stdout
+        )
+        if limited:
+            kind, delay = limited.groups()
+            refusal = SpotifyException(
+                429,
+                -1,
+                "Spotify Connect Web API preflight was refused",
+                reason=QUOTA_EXCEEDED if kind == "quota" else None,
+                headers={"Retry-After": delay},
+            )
+            web_api_cooldown.record(refusal)
+            raise refusal
+    if completed.returncode == 1 and any(
+        line.startswith("REFUSED:") for line in (completed.stderr or "").splitlines()
+    ):
+        raise ConnectQueueError(PREFLIGHT_REFUSED_MESSAGE)
+
+
 def queue_restricted_sonos(
     uri, playback, auth_manager
 ):  # pylint: disable=too-many-locals
@@ -133,11 +175,7 @@ def queue_restricted_sonos(
     Returns only after the command endpoint acknowledges the single addition.
     The Spotify app, rather than this private endpoint, confirms delivery.
     """
-    if os.getenv("BJORNIFY_CONNECT_ENABLED", "true").lower() not in {
-        "true",
-        "1",
-        "yes",
-    }:
+    if not connect_fallback_enabled():
         raise ConnectQueueError("The Spotify Connect fallback is disabled.")
     if not VALID_TRACK_URI.fullmatch(uri):
         raise ConnectQueueError("Only one Spotify track URI is supported.")
@@ -165,6 +203,7 @@ def queue_restricted_sonos(
 
     # Spotify's desktop playback grant is entirely separate from the personal
     # Web API grant. Neither credential appears in the subprocess arguments.
+    web_api_cooldown.check()
     web_token = personal_access_token(auth_manager)
     playback_auth = importlib.import_module("connect_playback_auth")
     try:
@@ -185,9 +224,6 @@ def queue_restricted_sonos(
     if web_token == playback_token:
         raise ConnectQueueError("Spotify Connect and Web API grants must be separate.")
 
-    envelope = json.dumps(
-        {"playback_token": playback_token, "web_api_token": web_token}
-    )
     command = [
         CONNECT_BINARY,
         playback_auth.PLAYBACK_CLIENT_ID,
@@ -199,19 +235,29 @@ def queue_restricted_sonos(
         "--confirm-write",
     ]
     try:
-        completed = subprocess.run(
-            command,
-            input=envelope,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=CONNECT_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise ConnectQueueError(
-            "Connect queue command failed or timed out; outcome is unknown."
-        ) from error
+        with web_api_cooldown.native_preflight() as descriptor:
+            envelope = json.dumps(
+                {
+                    "playback_token": playback_token,
+                    "web_api_token": web_token,
+                    "web_preflight_fd": descriptor,
+                }
+            )
+            completed = subprocess.run(
+                command,
+                input=envelope,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=CONNECT_TIMEOUT_SECONDS,
+                pass_fds=(descriptor,),
+            )
+    except OSError as error:
+        raise ConnectQueueError(CONNECT_START_FAILURE_MESSAGE) from error
+    except subprocess.TimeoutExpired as error:
+        raise ConnectQueueUncertain from error
 
+    _check_preflight_status(completed)
     if completed.returncode != 0 or not completed.stdout.startswith(
         "SENT: one Connect-state queue command"
     ):
@@ -221,8 +267,6 @@ def queue_restricted_sonos(
             "Restricted-Sonos queue command failed (exit status %d)",
             completed.returncode,
         )
-        raise ConnectQueueError(
-            "Spotify Connect did not confirm the queue request; outcome is unknown."
-        )
-    _LOGGER.info("Spotify Connect accepted a queue addition to Sonos room %s", name)
+        raise ConnectQueueUncertain
+    _LOGGER.info("Spotify Connect acknowledged one queue request")
     return True
