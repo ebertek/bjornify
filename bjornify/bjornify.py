@@ -1126,12 +1126,18 @@ def player_add_item_to_playback_queue(query):
         generation = _web_search_generation()
         if query.startswith("spotify:track:"):
             track = _spotify_metadata(generation, spotify.track, query) or {}
-            return _queue_search_result(generation, query, artist_names(track), track.get("name"))
-        results = _spotify_metadata(generation, spotify.search, q=query, limit=1, type="track")
+            return _queue_search_result(
+                generation, query, artist_names(track), track.get("name")
+            )
+        results = _spotify_metadata(
+            generation, spotify.search, q=query, limit=1, type="track"
+        )
         tracks = search_tracks(results)
         if tracks:
             track = tracks[0]
-            return _queue_search_result(generation, track["uri"], artist_names(track), track.get("name"))
+            return _queue_search_result(
+                generation, track["uri"], artist_names(track), track.get("name")
+            )
 
         _LOGGER.debug("No search results")
         return QueueResult("No search results.")
@@ -1325,9 +1331,18 @@ async def add_slash(
         await interaction.response.defer(ephemeral=True)
         try:
             generation = _web_search_generation()
-            track = await asyncio.to_thread(_spotify_metadata, generation, spotify.track, query) or {}
+            track = (
+                await asyncio.to_thread(
+                    _spotify_metadata, generation, spotify.track, query
+                )
+                or {}
+            )
             result = await asyncio.to_thread(
-                _queue_search_result, generation, query, artist_names(track), track.get("name")
+                _queue_search_result,
+                generation,
+                query,
+                artist_names(track),
+                track.get("name"),
             )
             await send_queue_followup(interaction, result)
         except (
@@ -1364,7 +1379,7 @@ async def add_slash(
         ):  # pylint: disable=too-few-public-methods
             """Dropdown UI component for letting the user select from search results."""
 
-            def __init__(self, parent_view: discord.ui.View):
+            def __init__(self, parent_view: "FallbackDropdownView"):
                 options = [
                     discord.SelectOption(
                         label=truncate(item_label(track)),
@@ -1405,19 +1420,28 @@ async def add_slash(
                         )
                         return
                     result = await asyncio.to_thread(
-                        _queue_search_result, generation, uri, artist_names(track), track.get("name")
+                        _queue_search_result,
+                        generation,
+                        uri,
+                        artist_names(track),
+                        track.get("name"),
                     )
                     self.disabled = result.outcome is not QueueOutcome.REJECTED
-                    await send_queue_followup(interaction_dropdown, result)
-                    if self.disabled:
-                        self.parent_view.stop()
-                        await interaction_dropdown.message.edit(view=self.parent_view)
-                        await interaction_dropdown.message.delete(delay=10)
+                    try:
+                        await send_queue_followup(interaction_dropdown, result)
+                    finally:
+                        if self.disabled:
+                            await self.parent_view.remove_prompt(delay=10)
+                except GrantChanged as error:
+                    self.disabled = True
+                    await self.parent_view.remove_prompt()
+                    await interaction_dropdown.followup.send(
+                        f"❌ {spotify_error_message(error)}", ephemeral=True
+                    )
                 except (
                     spotipy.exceptions.SpotifyException,
                     SpotifyOauthError,
                     SpotifyAuthorizationRequired,
-                    GrantChanged,
                 ) as error:
                     await interaction_dropdown.followup.send(
                         f"❌ {spotify_error_message(error)}", ephemeral=True
@@ -1430,17 +1454,23 @@ async def add_slash(
         ):  # pylint: disable=too-few-public-methods
             """Encapsulates the fallback dropdown in a Discord UI view."""
 
-            message: discord.Message | None
+            message: discord.WebhookMessage | None
 
             def __init__(self):
                 super().__init__(timeout=60)
                 self.message = None
 
+            async def remove_prompt(self, *, delay=None):
+                """Delete the ephemeral followup through its webhook."""
+                self.stop()
+                message, self.message = self.message, None
+                if message is not None:
+                    with suppress(discord.HTTPException):
+                        await message.delete(delay=delay)
+
             async def on_timeout(self):
                 """Remove the private temporary list after the selection expires."""
-                if self.message is not None:
-                    with suppress(discord.HTTPException):
-                        await self.message.delete()
+                await self.remove_prompt()
 
         view = FallbackDropdownView()
         view.add_item(FallbackDropdown(parent_view=view))

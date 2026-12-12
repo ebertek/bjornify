@@ -815,7 +815,9 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
         interaction = MagicMock()
         interaction.response.defer = AsyncMock()
         interaction.followup.send = AsyncMock(
-            return_value=MagicMock(delete=AsyncMock())
+            return_value=MagicMock(
+                spec=self.bjornify.discord.WebhookMessage, delete=AsyncMock()
+            )
         )
 
         async def scenario():
@@ -827,7 +829,41 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             self.assertIn("https://open.spotify.com/track/", modal["embed"].description)
             self.assertEqual(len(modal["view"].children[0].options), 1)
             await modal["view"].on_timeout()
-            interaction.followup.send.return_value.delete.assert_awaited_once()
+            interaction.followup.send.return_value.delete.assert_awaited_once_with(
+                delay=None
+            )
+
+        asyncio.run(scenario())
+
+    def test_successful_selection_deletes_saved_ephemeral_webhook_message(self):
+        """Selecting a result deletes the saved followup using its webhook route."""
+        uri = "spotify:track:" + "A" * 22
+        self.spotify.search.return_value = {
+            "tracks": {"items": [{"uri": uri, "name": "Song"}]}
+        }
+        self.spotify.current_playback.return_value = {"is_playing": True}
+        prompt = MagicMock(
+            spec=self.bjornify.discord.WebhookMessage, delete=AsyncMock()
+        )
+        ordinary = MagicMock(spec=self.bjornify.discord.Message, delete=AsyncMock())
+        interaction = MagicMock()
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock(return_value=prompt)
+        selected = MagicMock(user=interaction.user, message=ordinary)
+        selected.response.defer = AsyncMock()
+        selected.followup.send = AsyncMock(return_value=MagicMock(delete=AsyncMock()))
+
+        async def scenario():
+            await self.bjornify.add_slash.callback(interaction, query="Song")
+            view = interaction.followup.send.await_args.kwargs["view"]
+            dropdown = view.children[0]
+            with patch.object(type(dropdown), "values", [uri]):
+                await dropdown.callback(selected)
+            self.assertTrue(view.is_finished())
+            self.assertIsNone(view.message)
+            prompt.delete.assert_awaited_once_with(delay=10)
+            ordinary.delete.assert_not_awaited()
+            self.spotify.add_to_queue.assert_called_once_with(uri)
 
         asyncio.run(scenario())
 
@@ -1270,13 +1306,13 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             slash.followup.send = AsyncMock(return_value=MagicMock(delete=AsyncMock()))
             selection = MagicMock()
             selection.response.defer = AsyncMock()
-            selection.followup.send = AsyncMock(return_value=MagicMock())
-            chosen = MagicMock(user=selection.user)
+            prompt = MagicMock(spec=self.bjornify.discord.WebhookMessage)
+            selection.followup.send = AsyncMock(return_value=prompt)
+            ordinary = MagicMock(spec=self.bjornify.discord.Message)
+            chosen = MagicMock(user=selection.user, message=ordinary)
             chosen.response.defer = AsyncMock()
             chosen.response.send_message = AsyncMock()
             chosen.followup.send = AsyncMock(return_value=MagicMock(delete=AsyncMock()))
-            chosen.message.edit = AsyncMock()
-            chosen.message.delete = AsyncMock()
 
             with patch.object(
                 self.bjornify,
@@ -1300,6 +1336,9 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             self.assertNotIn("private-error-canary", message)
             self.assertTrue(dropdown.disabled)
             chosen.followup.send.assert_awaited_once()
+            prompt.delete.assert_awaited_once_with(delay=10)
+            ordinary.delete.assert_not_awaited()
+            ordinary.edit.assert_not_awaited()
 
         for failure in (
             None,
