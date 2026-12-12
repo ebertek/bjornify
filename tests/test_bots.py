@@ -1079,6 +1079,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             None,
             self.bjornify.ConnectQueueUncertain(),
             RuntimeError("private-error-canary"),
+            SpotifyException(500, -1, "private-error-canary"),
         ):
             with self.subTest(failure=type(failure).__name__):
                 asyncio.run(scenario(failure))

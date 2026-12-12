@@ -808,15 +808,16 @@ def _queue_via_connect(uri, playback, track_label):
         queue_restricted_sonos(uri, playback, auth_manager)
     except ConnectQueueUncertain:
         pass
-    except (
-        ConnectQueueError,
-        spotipy.exceptions.SpotifyException,
-        SpotifyAuthorizationRequired,
-        SpotifyOauthError,
-    ):
+    except (ConnectQueueError, SpotifyAuthorizationRequired, SpotifyOauthError):
         raise
     # pylint: disable-next=broad-exception-caught
     except Exception as failure:  # noqa: BLE001
+        if (
+            isinstance(failure, spotipy.exceptions.SpotifyException)
+            and failure.http_status == 429
+        ):
+            # Only the public Web API preflight raises a 429 through this boundary.
+            raise
         _LOGGER.warning("Connect queue outcome unknown (%s)", type(failure).__name__)
     else:
         return QueueResult(
