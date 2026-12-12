@@ -13,6 +13,13 @@ Connect pairing for disconnected grants. An already-dispatched request may finis
 at Spotify, while its response can no longer restore forgotten credentials. Reconnect
 explicitly using the appropriate authorization command.
 
+Search and autocomplete results belong to the grant that started the request.
+Björnify discards results from an older grant and rejects a stale dropdown
+selection before queueing. The autocomplete worker remains occupied until an
+already-dispatched request finishes. Reauthorization notices check the grant
+again after Discord destination lookup. A notice already dispatched can finish,
+while its delivery marker is written only for the same grant.
+
 Status uses local cache fields and the local clock. For a newly authorized Dashboard
 Web API grant, Björnify records the original authorization time and shows the estimated
 refresh-token expiry based on Spotify's published 180-day lifetime. Access-token refresh

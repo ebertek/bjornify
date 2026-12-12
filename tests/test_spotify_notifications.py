@@ -35,9 +35,9 @@ class SpotifyNotificationTests(unittest.TestCase):
 
     def setUp(self):
         """Allocate a temporary marker path and register cleanup."""
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.marker = Path(self.directory.name) / "alert-sent"
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.marker = Path(directory.name) / "alert-sent"
         self.store = GrantStore(self.marker.with_name("web.cache"))
         self.owner = MagicMock()
         self.owner.send = AsyncMock()

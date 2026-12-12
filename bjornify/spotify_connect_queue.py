@@ -31,7 +31,9 @@ PREFLIGHT_COOLDOWN_MESSAGE = (
 )
 PREFLIGHT_REFUSED_MESSAGE = "Spotify Connect could not verify the active session."
 CONNECT_START_FAILURE_MESSAGE = "Spotify Connect could not start."
-PLAYBACK_GRANT_UNAVAILABLE_MESSAGE = "Connect playback authorization is temporarily unavailable."
+PLAYBACK_GRANT_UNAVAILABLE_MESSAGE = (
+    "Connect playback authorization is temporarily unavailable."
+)
 LAN_TIMEOUT = (2, 4)
 MAX_ZERO_CONF_BYTES = 16 * 1024
 VALID_DEVICE_ID = re.compile(r"[0-9a-fA-F]{40}\Z")
