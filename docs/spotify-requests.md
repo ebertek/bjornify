@@ -14,7 +14,8 @@ native Sonos preflight reports only the 429 category and delay back to the Disco
 exits before sending a private queue command.
 
 Autocomplete waits briefly for typing to settle and shares one running search across identical
-inputs. It drops stale requests or requests that exceed the Discord response budget. The
+inputs. While that search runs, the latest input waits for the worker within its own Discord
+response budget. Stale and expired interactions drop their results and cannot start another search. The
 worker slot is held until the blocking request actually finishes. Suggestions live only as
 long as that request and its waiting interactions. Slash command search and track selection
 continue to work independently.
@@ -27,3 +28,13 @@ the existing Sonos identity checks. Account, scope, Premium, policy and other ge
 stop at the public API. The private command is attempted once. An acknowledgment leaves
 delivery unverified, and a timeout or unconfirmed write leaves the outcome unknown. Check the
 Spotify queue before repeating either request.
+
+
+## Restricted Sonos rollout check
+
+Before deploying this classifier, verify the denial returned by Spotify for the intended restricted
+Sonos session. In an owner-approved check, compare only its sanitized HTTP status and
+device-specific reason or message with `is_sonos_device_restriction()`. Keep private details
+and raw responses out of logs and issue comments. If the denial is generic, including
+`Player command failed: Restriction violated`, the classifier rejects it. Keep the rollout
+pending until a device-specific denial is confirmed or the fallback decision in #51 is resolved.

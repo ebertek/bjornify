@@ -22,6 +22,11 @@ from spotipy.exceptions import SpotifyException
 _LOGGER = logging.getLogger(__name__)
 CONNECT_BINARY = "/usr/local/bin/bjornify-connect"
 CONNECT_TIMEOUT_SECONDS = 65
+PREFLIGHT_COOLDOWN_MESSAGE = (
+    "Spotify entered a cooldown before the Connect preflight. Try again."
+)
+PREFLIGHT_REFUSED_MESSAGE = "Spotify Connect could not verify the active session."
+CONNECT_START_FAILURE_MESSAGE = "Spotify Connect could not start."
 LAN_TIMEOUT = (2, 4)
 MAX_ZERO_CONF_BYTES = 16 * 1024
 VALID_DEVICE_ID = re.compile(r"[0-9a-fA-F]{40}\Z")
@@ -140,9 +145,7 @@ def _check_preflight_status(completed):
     """Read only the native child's fixed Web API 429 status line."""
     if completed.returncode == 1 and completed.stdout.strip() == "WEB_API_COOLDOWN":
         web_api_cooldown.check()
-        raise ConnectQueueError(
-            "Spotify entered a cooldown before the Connect preflight. Try again."
-        )
+        raise ConnectQueueError(PREFLIGHT_COOLDOWN_MESSAGE)
     if completed.returncode == 1:
         limited = re.fullmatch(
             r"WEB_API_429 (quota|rate) ([0-9]{1,12}|unknown)\n?", completed.stdout
@@ -161,7 +164,7 @@ def _check_preflight_status(completed):
     if completed.returncode == 1 and any(
         line.startswith("REFUSED:") for line in (completed.stderr or "").splitlines()
     ):
-        raise ConnectQueueError("Spotify Connect could not verify the active session.")
+        raise ConnectQueueError(PREFLIGHT_REFUSED_MESSAGE)
 
 
 def queue_restricted_sonos(
@@ -250,7 +253,7 @@ def queue_restricted_sonos(
                 pass_fds=(descriptor,),
             )
     except OSError as error:
-        raise ConnectQueueError("Spotify Connect could not start.") from error
+        raise ConnectQueueError(CONNECT_START_FAILURE_MESSAGE) from error
     except subprocess.TimeoutExpired as error:
         raise ConnectQueueUncertain from error
 

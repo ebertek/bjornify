@@ -802,6 +802,35 @@ async def send_queue_followup(interaction, result):
         await message.delete(delay=10)
 
 
+def _queue_via_connect(uri, playback, track_label):
+    """Call the private backend once and preserve uncertainty at its boundary."""
+    try:
+        queue_restricted_sonos(uri, playback, auth_manager)
+    except ConnectQueueUncertain:
+        pass
+    except (
+        ConnectQueueError,
+        spotipy.exceptions.SpotifyException,
+        SpotifyAuthorizationRequired,
+        SpotifyOauthError,
+    ):
+        raise
+    # pylint: disable-next=broad-exception-caught
+    except Exception as failure:  # noqa: BLE001
+        _LOGGER.warning("Connect queue outcome unknown (%s)", type(failure).__name__)
+    else:
+        return QueueResult(
+            f"Spotify Connect acknowledged the request for {track_label}. "
+            "Check the Spotify queue to verify delivery.",
+            QueueOutcome.SENT,
+        )
+    return QueueResult(
+        "Spotify Connect queue outcome is unknown. "
+        "Check the Spotify queue before retrying.",
+        QueueOutcome.UNKNOWN,
+    )
+
+
 @bot.command(name="add")
 async def add_track(ctx, *, query: str):
     """Add a track to the Spotify playback queue."""
@@ -917,22 +946,11 @@ def player_add_track(
                         was_paused,
                     )
                     _LOGGER.debug("Queue path=connect error_class=restricted_device")
-                    queue_restricted_sonos(uri, playback_results, auth_manager)
-                except ConnectQueueUncertain:
-                    return QueueResult(
-                        "Spotify Connect queue outcome is unknown. "
-                        "Check the Spotify queue before retrying.",
-                        QueueOutcome.UNKNOWN,
-                    )
+                    return _queue_via_connect(uri, playback_results, queued)
                 except ConnectQueueError as queue_error:
                     return QueueResult(
                         f"Restricted Sonos queue fallback unavailable: {queue_error}"
                     )
-                return QueueResult(
-                    f"Spotify Connect acknowledged the request for {queued}. "
-                    "Check the Spotify queue to verify delivery.",
-                    QueueOutcome.SENT,
-                )
             _LOGGER.debug("Queue path=spotify result=accepted")
             _LOGGER.info("Queued: %s", queued)
             if was_paused:
@@ -1245,9 +1263,32 @@ async def _search_track_choices(current):
     ]
 
 
-async def autocomplete_tracks(interaction: discord.Interaction, current: str):
-    """Debounce stale input and share at most one running Spotify search."""
+async def _latest_track_choices(requester, request, current):
+    """Wait for the sole worker while this interaction is still current."""
     global _AUTOCOMPLETE_SEARCH  # pylint: disable=global-statement
+    while _AUTOCOMPLETE_LATEST.get(requester) is request:
+        active = _AUTOCOMPLETE_SEARCH
+        if active is None:
+            search = asyncio.create_task(_search_track_choices(current))
+            active = _AUTOCOMPLETE_SEARCH = current, search
+
+            def forget(completed):
+                """Release the worker slot even if all waiting interactions expired."""
+                global _AUTOCOMPLETE_SEARCH  # pylint: disable=global-statement
+                _AUTOCOMPLETE_SEARCH = None
+                if not completed.cancelled() and completed.exception() is not None:
+                    _LOGGER.warning("Spotify autocomplete search failed")
+
+            search.add_done_callback(forget)
+        query, search = active
+        await asyncio.wait((search,))
+        if query == current and _AUTOCOMPLETE_LATEST.get(requester) is request:
+            return search.result()
+    return []
+
+
+async def autocomplete_tracks(interaction: discord.Interaction, current: str):
+    """Debounce stale input and search the latest query within the response budget."""
     requester = interaction.user.id
     request = object()
     _AUTOCOMPLETE_LATEST[requester] = request
@@ -1257,27 +1298,7 @@ async def autocomplete_tracks(interaction: discord.Interaction, current: str):
             return []
         async with asyncio.timeout(AUTOCOMPLETE_BUDGET):
             await asyncio.sleep(AUTOCOMPLETE_DEBOUNCE)
-            if _AUTOCOMPLETE_LATEST.get(requester) is not request:
-                return []
-            active = _AUTOCOMPLETE_SEARCH
-            if active is not None:
-                query, search = active
-                if query != current:
-                    return []
-            else:
-                search = asyncio.create_task(_search_track_choices(current))
-                _AUTOCOMPLETE_SEARCH = current, search
-
-                def forget(completed):
-                    """Release the worker slot when the thread actually finishes."""
-                    global _AUTOCOMPLETE_SEARCH  # pylint: disable=global-statement
-                    _AUTOCOMPLETE_SEARCH = None
-                    if not completed.cancelled() and completed.exception() is not None:
-                        _LOGGER.warning("Spotify autocomplete search failed")
-
-                search.add_done_callback(forget)
-            choices = await asyncio.shield(search)
-            return choices if _AUTOCOMPLETE_LATEST.get(requester) is request else []
+            return await _latest_track_choices(requester, request, current)
     except (TimeoutError, KeyError, TypeError, IndexError):
         return []
     finally:

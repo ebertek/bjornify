@@ -840,6 +840,74 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
 
         asyncio.run(scenario())
 
+    def test_autocomplete_searches_latest_input_after_the_running_query(self):
+        """A search already in flight cannot discard the requester's final input."""
+
+        async def scenario():
+            requested = Event()
+            release = Event()
+
+            def search(*, q, **_kwargs):
+                if q == "slow":
+                    requested.set()
+                    if not release.wait(5):
+                        raise TimeoutError
+                return {
+                    "tracks": {
+                        "items": [
+                            {
+                                "artists": [{"name": "Artist"}],
+                                "name": q,
+                                "uri": f"spotify:track:{q}",
+                            }
+                        ]
+                    }
+                }
+
+            self.spotify.search.side_effect = search
+            interaction = MagicMock()
+            with patch.object(self.bjornify, "AUTOCOMPLETE_DEBOUNCE", 0):
+                old = asyncio.create_task(
+                    self.bjornify.autocomplete_tracks(interaction, "slow")
+                )
+                try:
+                    self.assertTrue(await asyncio.to_thread(requested.wait, 1))
+                    intermediate = asyncio.create_task(
+                        self.bjornify.autocomplete_tracks(interaction, "slowdi")
+                    )
+                    latest = asyncio.create_task(
+                        self.bjornify.autocomplete_tracks(interaction, "slowdive")
+                    )
+                    matching = asyncio.create_task(
+                        self.bjornify.autocomplete_tracks(MagicMock(), "slowdive")
+                    )
+                    await asyncio.sleep(0)
+                    self.spotify.search.assert_called_once_with(
+                        q="slow", limit=5, type="track"
+                    )
+                finally:
+                    release.set()
+
+                self.assertEqual(await old, [])
+                self.assertEqual(await intermediate, [])
+                self.assertEqual(
+                    [choice.value for choice in await latest],
+                    ["spotify:track:slowdive"],
+                )
+                self.assertEqual(
+                    [choice.value for choice in await matching],
+                    ["spotify:track:slowdive"],
+                )
+                self.assertEqual(
+                    self.spotify.search.call_args_list,
+                    [
+                        call(q="slow", limit=5, type="track"),
+                        call(q="slowdive", limit=5, type="track"),
+                    ],
+                )
+
+        asyncio.run(scenario())
+
     def test_429_long_retry_after_does_not_block_command(self):
         """A long rate-limit interval is surfaced without repeated writes."""
         request = MagicMock(
@@ -969,7 +1037,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             403, -1, "Restricted device"
         )
 
-        async def scenario(uncertain):
+        async def scenario(failure):
             context = MagicMock(send=AsyncMock())
             slash = MagicMock()
             slash.response.defer = AsyncMock()
@@ -987,9 +1055,7 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             with patch.object(
                 self.bjornify,
                 "queue_restricted_sonos",
-                side_effect=(
-                    self.bjornify.ConnectQueueUncertain() if uncertain else None
-                ),
+                side_effect=failure,
             ) as queue:
                 await self.bjornify.add_track.callback(context, query=uri)
                 await self.bjornify.add_slash.callback(slash, query=uri)
@@ -1003,16 +1069,19 @@ class BotBehaviorTests(unittest.TestCase):  # pylint: disable=too-many-public-me
             message = context.send.await_args.args[0]
             self.assertEqual(slash.followup.send.await_args.args[0], message)
             self.assertEqual(chosen.followup.send.await_args.args[0], message)
-            self.assertIn(
-                "outcome is unknown" if uncertain else "acknowledged", message
-            )
+            self.assertIn("outcome is unknown" if failure else "acknowledged", message)
             self.assertNotIn("Queued:", message)
+            self.assertNotIn("private-error-canary", message)
             self.assertTrue(dropdown.disabled)
             chosen.followup.send.assert_awaited_once()
 
-        for uncertain in (False, True):
-            with self.subTest(uncertain=uncertain):
-                asyncio.run(scenario(uncertain))
+        for failure in (
+            None,
+            self.bjornify.ConnectQueueUncertain(),
+            RuntimeError("private-error-canary"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                asyncio.run(scenario(failure))
 
     def test_only_discord_owner_can_start_connect_playback(self):
         """Nonowners cannot obtain private device-pairing challenges."""
